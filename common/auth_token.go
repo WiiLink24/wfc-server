@@ -28,9 +28,8 @@ func generateRandom(n int) []byte {
 }
 
 var (
-	authTokenKey   = generateRandom(16)
-	authTokenIV    = generateRandom(16)
-	authTokenMagic = generateRandom(8)
+	// "WLNASKEY"
+	authTokenMagic = []byte{0x57, 0x4C, 0x4E, 0x41, 0x53, 0x4B, 0x45, 0x59}
 
 	loginTicketKey   = generateRandom(16)
 	loginTicketIV    = generateRandom(16)
@@ -44,7 +43,6 @@ var (
 )
 
 type NASAuthToken struct {
-	IssueTime         uint64
 	UserID            uint64
 	ConsoleFriendCode uint64
 	Region            byte
@@ -57,31 +55,23 @@ type NASAuthToken struct {
 	Magic             [8]byte
 }
 
-var nasAuthTokenSize = (binary.Size(NASAuthToken{}) + aes.BlockSize - 1) & ^(aes.BlockSize - 1)
+var nasAuthTokenSize = binary.Size(NASAuthToken{})
 
 func (t NASAuthToken) Marshal() string {
-	t.IssueTime = uint64(time.Now().UTC().Unix())
 	copy(t.Magic[:], authTokenMagic)
 
 	var buf bytes.Buffer
 	ShouldNotError(binary.Write(&buf, binary.LittleEndian, t))
 
-	// Pad to CBC block size
-	data := append(buf.Bytes(), make([]byte, nasAuthTokenSize-len(buf.Bytes()))...)
-
-	block, err := aes.NewCipher(authTokenKey)
-	ShouldNotError(err)
-	cipher.NewCBCEncrypter(block, authTokenIV).CryptBlocks(data, data)
-
-	return "NDS" + Base64DwcEncoding.EncodeToString(data)
+	return "WLNAS" + Base64DwcEncoding.EncodeToString(buf.Bytes())
 }
 
 func (t *NASAuthToken) Unmarshal(data string) error {
-	if !strings.HasPrefix(data, "NDS") {
+	if !strings.HasPrefix(data, "WLNAS") {
 		return ErrTokenLength
 	}
 
-	blob, err := Base64DwcEncoding.DecodeString(data[3:])
+	blob, err := Base64DwcEncoding.DecodeString(data[5:])
 	if err != nil {
 		return err
 	}
@@ -90,10 +80,6 @@ func (t *NASAuthToken) Unmarshal(data string) error {
 		return ErrTokenLength
 	}
 
-	block, err := aes.NewCipher(authTokenKey)
-	ShouldNotError(err)
-	cipher.NewCBCDecrypter(block, authTokenIV).CryptBlocks(blob, blob)
-
 	reader := bytes.NewReader(blob)
 	if err := binary.Read(reader, binary.LittleEndian, t); err != nil {
 		return err
@@ -101,12 +87,6 @@ func (t *NASAuthToken) Unmarshal(data string) error {
 
 	if !bytes.Equal(t.Magic[:], authTokenMagic) {
 		return ErrTokenMagic
-	}
-
-	currentTime := time.Now().UTC()
-	issueTime := time.Unix(int64(t.IssueTime), 0)
-	if issueTime.Before(currentTime.Add(-10*time.Minute)) || issueTime.After(currentTime) {
-		return ErrTokenExpired
 	}
 
 	return nil
