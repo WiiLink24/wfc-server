@@ -1,7 +1,6 @@
 package main
 
 import (
-	"errors"
 	"io"
 	"net"
 	"net/rpc"
@@ -555,11 +554,6 @@ func handleConnection(server serverInfo, conn net.Conn, index uint64) {
 	}
 }
 
-var (
-	ErrBadIndex = errors.New("incorrect connection index")
-	ErrorBusy   = errors.New("backend is busy")
-)
-
 // RPCFrontendPacket.SendPacket is called by the backend to send a packet to a connection
 func (r *RPCFrontendPacket) SendPacket(args RPCFrontendPacket, _ *struct{}) error {
 	rpcMutex.Lock()
@@ -567,7 +561,7 @@ func (r *RPCFrontendPacket) SendPacket(args RPCFrontendPacket, _ *struct{}) erro
 
 	conn := connections[args.Server][args.Index]
 	if conn == nil {
-		return ErrBadIndex
+		return common.ErrFrontendBadIndex
 	}
 
 	_, err := (*conn).Write(args.Data)
@@ -582,7 +576,7 @@ func (r *RPCFrontendPacket) CloseConnection(args RPCFrontendPacket, _ *struct{})
 
 	conn := connections[args.Server][args.Index]
 	if conn == nil {
-		return ErrBadIndex
+		return common.ErrFrontendBadIndex
 	}
 
 	return (*conn).Close()
@@ -636,7 +630,7 @@ func (r *RPCFrontendPacket) VerifyState(uuid string, reload *bool) error {
 		rpcMutex.Unlock()
 		logging.Error("FRONTEND", "Failed to verify UUID, backend is active")
 		*reload = false
-		return ErrorBusy
+		return common.ErrBackendBusy
 	}
 
 	if uuid != frontendUuid {

@@ -27,7 +27,7 @@ func kickPlayer(profileID uint32, reason string) {
 
 		case "network_error":
 			// No error message
-			common.ShouldNotError(common.CloseConnection(ServerName, session.ConnIndex))
+			_ = common.CloseConnection(ServerName, session.ConnIndex)
 			return
 		}
 

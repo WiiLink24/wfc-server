@@ -1,17 +1,12 @@
 package common
 
-import "reflect"
+import (
+	"reflect"
+)
 
 // MaybeUnused is a helper function to mark variables as used to avoid compiler warnings.
 func MaybeUnused(v ...interface{}) struct{} {
 	return struct{}{}
-}
-
-// ShouldNotError panics if the error is not nil.
-func ShouldNotError(err error) {
-	if err != nil {
-		panic(err)
-	}
 }
 
 // ReverseMap takes a map and returns a new map with the keys and values reversed.

@@ -483,7 +483,7 @@ func (g *GameSpySession) replyError(gpErr GPError) {
 			if err != nil {
 				logging.Error("GPCM", "Failed to send packet:", err)
 			}
-			common.ShouldNotError(common.CloseConnection(ServerName, g.ConnIndex))
+			_ = common.CloseConnection(ServerName, g.ConnIndex)
 		}
 		logging.Event("gpcm_returned_error", map[string]any{
 			"profile_id":   g.User.ProfileId,
@@ -506,7 +506,7 @@ func (g *GameSpySession) replyError(gpErr GPError) {
 		if err != nil {
 			logging.Error("GPCM", "Failed to send packet:", err)
 		}
-		common.ShouldNotError(common.CloseConnection(ServerName, g.ConnIndex))
+		_ = common.CloseConnection(ServerName, g.ConnIndex)
 	}
 
 	logging.Event("gpcm_returned_error", map[string]any{
