@@ -135,6 +135,9 @@ func handleRequest(w http.ResponseWriter, r *http.Request) {
 }
 
 func getModuleName(r *http.Request) string {
+	if common.IsInternalIP(r.RemoteAddr) && r.Header.Get("X-Forwarded-For") != "" {
+		return "NAS:" + r.Header.Get("X-Forwarded-For") + "*"
+	}
 	return "NAS:" + r.RemoteAddr
 }
 

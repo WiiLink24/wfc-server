@@ -1,6 +1,7 @@
 package common
 
 import (
+	"net/netip"
 	"strconv"
 	"strings"
 )
@@ -105,6 +106,29 @@ func IsReservedIP(ip int32) bool {
 			return true
 		}
 	}
-
 	return false
+}
+
+func IsLocalhost(ipStr string) bool {
+	addr, err := netip.ParseAddr(ipStr)
+	if err != nil {
+		addrPort, err := netip.ParseAddrPort(ipStr)
+		if err != nil {
+			return false
+		}
+		addr = addrPort.Addr()
+	}
+	return addr.IsLoopback()
+}
+
+func IsInternalIP(ipStr string) bool {
+	addr, err := netip.ParseAddr(ipStr)
+	if err != nil {
+		addrPort, err := netip.ParseAddrPort(ipStr)
+		if err != nil {
+			return false
+		}
+		addr = addrPort.Addr()
+	}
+	return addr.IsPrivate() || addr.IsLoopback() || addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast()
 }
