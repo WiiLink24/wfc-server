@@ -80,7 +80,7 @@ func login(moduleName string, fields map[string][]byte) map[string]string {
 
 	var err error
 	token.UserID, err = strconv.ParseUint(string(strUserId), 10, 64)
-	if err != nil || token.UserID >= 0x80000000000 {
+	if err != nil || token.UserID > common.MaxUserID {
 		logging.Error(moduleName, "Invalid userid string in form")
 		param["returncd"] = "103"
 		return param
@@ -156,6 +156,8 @@ func login(moduleName string, fields map[string][]byte) map[string]string {
 
 	switch isWii {
 	case false:
+		token.ConsoleFriendCode = 0
+
 		devname, ok := fields["devname"]
 		if !ok {
 			logging.Error(moduleName, "No devname in form")
@@ -178,7 +180,7 @@ func login(moduleName string, fields map[string][]byte) map[string]string {
 		}
 
 		token.ConsoleFriendCode, err = strconv.ParseUint(string(cfc), 10, 64)
-		if err != nil || token.ConsoleFriendCode > 9999999999999999 {
+		if err != nil || token.ConsoleFriendCode > common.MaxWiiFriendCode {
 			logging.Error(moduleName, "Invalid cfc string in form")
 			param["returncd"] = "103"
 			return param

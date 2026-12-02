@@ -210,7 +210,8 @@ func (g *GameSpySession) login(command common.GameSpyCommand) {
 	g.UnitCode = authTokenObj.UnitCode
 
 	var endianness binary.ByteOrder = binary.LittleEndian
-	if g.UnitCode == UnitCodeWii {
+	if g.UnitCode != UnitCodeDS {
+		g.UnitCode = UnitCodeWii
 		endianness = binary.BigEndian
 	}
 
@@ -230,8 +231,6 @@ func (g *GameSpySession) login(command common.GameSpyCommand) {
 		}
 	}
 
-	g.LoginInfoSet = true
-
 	logging.Event(
 		"received_login_info",
 		map[string]any{
@@ -243,6 +242,28 @@ func (g *GameSpySession) login(command common.GameSpyCommand) {
 			"ip_address":   g.RemoteAddr,
 		},
 	)
+
+	g.LoginInfoSet = true
+
+	if authTokenObj.UserID > common.MaxUserID {
+		logging.Error(g.ModuleName, "Invalid user ID:", aurora.Cyan(authTokenObj.UserID))
+		g.replyError(ErrLogin)
+		return
+	}
+
+	if g.ConsoleFriendCode > common.MaxWiiFriendCode {
+		logging.Error(g.ModuleName, "Invalid console friend code:", aurora.Cyan(g.ConsoleFriendCode))
+		g.replyError(ErrLogin)
+		return
+	}
+
+	gsbrCode := common.NullTerminatedString(authTokenObj.GsbrCode[:])
+
+	if len(gsbrCode) < 3 {
+		logging.Error(g.ModuleName, "Invalid gsbr code:", aurora.Cyan(gsbrCode))
+		g.replyError(ErrLogin)
+		return
+	}
 
 	expectedUnitCode := common.GetExpectedUnitCode(g.GameName)
 	if (g.UnitCode != UnitCodeDS && g.UnitCode != UnitCodeWii) || (g.UnitCode != expectedUnitCode && expectedUnitCode != UnitCodeDSAndWii) {
@@ -287,6 +308,7 @@ func (g *GameSpySession) login(command common.GameSpyCommand) {
 		return
 	}
 
+	// This challenge can be easily spoofed, so it's not much of a security check
 	nasChallenge := common.NullTerminatedString(authTokenObj.Challenge[:])
 
 	response := generateResponse(g.Challenge, nasChallenge, authToken, command.OtherValues["challenge"])
@@ -313,7 +335,7 @@ func (g *GameSpySession) login(command common.GameSpyCommand) {
 		cmdProfileId = uint32(cmdProfileId2)
 	}
 
-	if !g.performLoginWithDatabase(authTokenObj.UserID, common.NullTerminatedString(authTokenObj.GsbrCode[:]), cmdProfileId, defaultKey, deviceId, deviceAuth) {
+	if !g.performLoginWithDatabase(authTokenObj.UserID, gsbrCode, cmdProfileId, defaultKey, deviceId, deviceAuth) {
 		return
 	}
 
