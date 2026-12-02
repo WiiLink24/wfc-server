@@ -1,26 +1,25 @@
-package serverbrowser
+package filter
 
 import (
 	"fmt"
 	"testing"
-	"wwfc/filter"
 )
 
 func parseFilter(t *testing.T, expression string) {
-	_, err := filter.Parse(expression)
+	_, err := Parse(expression)
 	if err != nil {
 		t.Error(err)
 	}
 }
 
 func evalFilter(t *testing.T, expression string, queryGame string, context map[string]string) {
-	tree, err := filter.Parse(expression)
+	tree, err := Parse(expression)
 	if err != nil {
 		t.Error(err)
 		return
 	}
 
-	ret, err := filter.Eval(tree, context, queryGame)
+	ret, err := Eval(tree, context, queryGame)
 	if err != nil {
 		t.Error(err)
 		return

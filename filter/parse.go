@@ -2,7 +2,6 @@
 package filter
 
 import (
-	"errors"
 	"fmt"
 	"strings"
 	"unicode"
@@ -22,7 +21,7 @@ func Parse(input string) (root *TreeNode, err error) {
 	defer func() {
 		if str := recover(); str != nil {
 			root = nil
-			err = errors.New(str.(string))
+			err = fmt.Errorf("%v", str)
 		}
 	}()
 

@@ -2,7 +2,7 @@
 package filter
 
 import (
-	"errors"
+	"fmt"
 	"regexp"
 	"strconv"
 	"strings"
@@ -19,7 +19,7 @@ func Eval(basenode *TreeNode, context map[string]string, queryGame string) (valu
 	defer func() {
 		if str := recover(); str != nil {
 			value = 0
-			err = errors.New(str.(string))
+			err = fmt.Errorf("%v", str)
 		}
 	}()
 
@@ -314,10 +314,16 @@ func (e *expression) evalMathXor(val1, val2 int64) int64 {
 }
 
 func (e *expression) evalMathLShift(val1, val2 int64) int64 {
+	if val2 < 0 {
+		panic("negative shift amount")
+	}
 	return val1 << val2
 }
 
 func (e *expression) evalMathRShift(val1, val2 int64) int64 {
+	if val2 < 0 {
+		panic("negative shift amount")
+	}
 	return val1 >> val2
 }
 
