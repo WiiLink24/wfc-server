@@ -1,6 +1,6 @@
 name: golangci-lint
 on:
-  [push, pull_request]
+  [push, pull_request, workflow_call]
 
 permissions:
   contents: read
@@ -17,4 +17,4 @@ jobs:
       - name: golangci-lint
         uses: golangci/golangci-lint-action@v9
         with:
-          version: v2.11
+          version: v2.15
