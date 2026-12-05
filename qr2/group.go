@@ -550,7 +550,7 @@ func ProcessMKWSelectRecord(profileId uint32, key string, value string) {
 	session := login.session
 	if session == nil {
 		mutex.Unlock()
-		logging.Warn(moduleName, "Received SELECT record  from profile ID", aurora.Cyan(profileId), "but no session exists")
+		logging.Warn(moduleName, "Received SELECT record from profile ID", aurora.Cyan(profileId), "but no session exists")
 		return
 	}
 	mutex.Unlock()
@@ -595,7 +595,6 @@ func ProcessMKWSelectRecord(profileId uint32, key string, value string) {
 		group.MKWEngineClassID = int(ccId)
 		return
 	}
-
 }
 
 // saveGroups saves the current groups state to disk.

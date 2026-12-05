@@ -66,6 +66,18 @@ func Logout(profileID uint32) {
 	delete(logins, profileID)
 }
 
+func GetMyGroup(profileId uint32) (groupName string, isPrivate bool) {
+	mutex.Lock()
+	defer mutex.Unlock()
+
+	login := logins[profileId]
+	if login == nil || login.session == nil || login.session.groupPointer == nil {
+		return "", false
+	}
+
+	return login.session.groupPointer.GroupName, login.session.groupPointer.MatchType == "2" || login.session.groupPointer.MatchType == "3"
+}
+
 // Save logins to a file. Expects the mutex to be locked.
 func saveLogins() error {
 	file, err := os.OpenFile("state/qr2_logins.gob", os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644)

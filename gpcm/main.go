@@ -54,6 +54,8 @@ type GameSpySession struct {
 
 	ReadBuffer  []byte
 	WriteBuffer string
+
+	BadPacketSenderID uint32
 }
 
 var (

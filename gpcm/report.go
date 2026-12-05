@@ -27,10 +27,26 @@ func (g *GameSpySession) handleWWFCReport(command common.GameSpyCommand) {
 			}
 
 			logging.Warn(g.ModuleName, "Report bad packet from", aurora.BrightCyan(strconv.FormatUint(profileId, 10)))
-			logging.Event("reported_bad_packet", map[string]any{
-				"profile_id": g.User.ProfileId,
-				"sender_id":  profileId,
-			})
+
+			g.BadPacketSenderID = uint32(profileId)
+
+		case "wl:bad_packet_data":
+			logging.Warn(g.ModuleName, "Report bad packet data:", aurora.BrightCyan(value))
+
+			if g.BadPacketSenderID != 0 {
+				report := map[string]any{
+					"profile_id": g.User.ProfileId,
+					"sender_id":  g.BadPacketSenderID,
+					"packet":     value,
+				}
+				if groupName, isPrivate := qr2.GetMyGroup(g.User.ProfileId); groupName != "" {
+					report["group_name"] = groupName
+					report["is_private_match"] = isPrivate
+				}
+				logging.Event("reported_bad_packet", report)
+
+				g.BadPacketSenderID = 0
+			}
 
 		case "wl:stall":
 			profileId, err := strconv.ParseUint(value, 10, 32)
