@@ -66,16 +66,16 @@ func Logout(profileID uint32) {
 	delete(logins, profileID)
 }
 
-func GetMyGroup(profileId uint32) (groupName string, isPrivate bool) {
+func GetMyGroupInfo(profileId uint32) (groupName string, isPrivate bool, aid string) {
 	mutex.Lock()
 	defer mutex.Unlock()
 
 	login := logins[profileId]
 	if login == nil || login.session == nil || login.session.groupPointer == nil {
-		return "", false
+		return "", false, ""
 	}
 
-	return login.session.groupPointer.GroupName, login.session.groupPointer.MatchType == "2" || login.session.groupPointer.MatchType == "3"
+	return login.session.groupPointer.GroupName, login.session.groupPointer.MatchType == "2" || login.session.groupPointer.MatchType == "3", login.session.Data["+aid"]
 }
 
 // Save logins to a file. Expects the mutex to be locked.

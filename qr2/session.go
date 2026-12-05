@@ -105,6 +105,9 @@ func (session *Session) removeFromGroup() {
 		}
 	}
 
+	delete(session.Data, "+localplayers")
+	delete(session.Data, "+aid")
+
 	logging.Event(
 		"group_left",
 		map[string]any{
@@ -116,7 +119,6 @@ func (session *Session) removeFromGroup() {
 
 	session.groupPointer = nil
 	session.GroupName = ""
-
 }
 
 // Update session data, creating the session if it doesn't exist. Returns a copy of the session data.

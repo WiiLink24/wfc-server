@@ -78,6 +78,7 @@ func processResvOK(moduleName string, matchVersion int, reservation common.Match
 		sender.Data["+joinindex"] = "0"
 		if matchVersion == 90 {
 			sender.Data["+localplayers"] = strconv.FormatUint(uint64(resvOK.LocalPlayerCount), 10)
+			sender.Data["+aid"] = strconv.FormatUint(uint64(resvOK.SenderAID), 10)
 		}
 
 		sender.groupPointer = group
@@ -125,6 +126,7 @@ func processResvOK(moduleName string, matchVersion int, reservation common.Match
 	destination.Data["+joinindex"] = strconv.Itoa(group.LastJoinIndex)
 	if matchVersion == 90 {
 		destination.Data["+localplayers"] = strconv.FormatUint(uint64(reservation.LocalPlayerCount), 10)
+		sender.Data["+aid"] = strconv.FormatUint(uint64(resvOK.ReceiverNewAID), 10)
 	}
 
 	if destination.groupPointer != nil && destination.groupPointer != group {

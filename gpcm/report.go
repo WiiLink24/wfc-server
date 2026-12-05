@@ -39,9 +39,12 @@ func (g *GameSpySession) handleWWFCReport(command common.GameSpyCommand) {
 					"sender_id":  g.BadPacketSenderID,
 					"packet":     value,
 				}
-				if groupName, isPrivate := qr2.GetMyGroup(g.User.ProfileId); groupName != "" {
+				if groupName, isPrivate, aid := qr2.GetMyGroupInfo(g.BadPacketSenderID); groupName != "" {
 					report["group_name"] = groupName
 					report["is_private_match"] = isPrivate
+					if aid != "" {
+						report["sender_aid"] = aid
+					}
 				}
 				logging.Event("reported_bad_packet", report)
 
