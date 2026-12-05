@@ -204,6 +204,7 @@ func HandlePacket(index uint64, data []byte) {
 	length := len(session.ReadBuffer) + len(data)
 	if length > 0x4000 {
 		logging.Error(session.ModuleName, "Buffer overflow")
+		session.replyError(ErrParse)
 		return
 	}
 
