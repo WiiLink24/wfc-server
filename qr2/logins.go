@@ -75,7 +75,7 @@ func GetMyGroupInfo(profileId uint32) (groupName string, isPrivate bool, aid str
 		return "", false, ""
 	}
 
-	return login.session.groupPointer.GroupName, login.session.groupPointer.MatchType == "2" || login.session.groupPointer.MatchType == "3", login.session.Data["+aid"]
+	return login.session.GroupName, login.session.groupPointer.MatchType == "2" || login.session.groupPointer.MatchType == "3", login.session.Data["+aid"]
 }
 
 // Save logins to a file. Expects the mutex to be locked.

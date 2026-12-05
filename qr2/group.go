@@ -96,15 +96,20 @@ func processResvOK(moduleName string, matchVersion int, reservation common.Match
 		if group.GameName == "mariokartwii" {
 			eventData["mario_kart_wii_region"] = group.MKWRegion
 		}
+		if matchVersion == 90 {
+			eventData["aid"] = resvOK.SenderAID
+		}
 		logging.Event("group_created", eventData)
 	}
 
 	// Keep group ID updated
 	group.GroupID = resvOK.GroupID
 
-	// Set connecting
-	sender.Data["+conn_"+destination.Data["+joinindex"]] = "1"
-	destination.Data["+conn_"+sender.Data["+joinindex"]] = "1"
+	defer func() {
+		// Set connecting once the join index is set
+		sender.Data["+conn_"+destination.Data["+joinindex"]] = "1"
+		destination.Data["+conn_"+sender.Data["+joinindex"]] = "1"
+	}()
 
 	if group.players[destination] {
 		// Player is already in the group
@@ -112,27 +117,30 @@ func processResvOK(moduleName string, matchVersion int, reservation common.Match
 	}
 
 	logging.Notice(moduleName, "New player", aurora.BrightCyan(destination.Data["dwc_pid"]), "in group", aurora.Cyan(group.GroupName))
-
-	logging.Event(
-		"group_joined",
-		map[string]any{
-			"dwc_group_id": group.GroupID,
-			"group_name":   group.GroupName,
-			"profile_id":   destination.Data["dwc_pid"],
-		},
-	)
-
 	group.LastJoinIndex++
-	destination.Data["+joinindex"] = strconv.Itoa(group.LastJoinIndex)
-	if matchVersion == 90 {
-		destination.Data["+localplayers"] = strconv.FormatUint(uint64(reservation.LocalPlayerCount), 10)
-		sender.Data["+aid"] = strconv.FormatUint(uint64(resvOK.ReceiverNewAID), 10)
+
+	eventData := map[string]any{
+		"dwc_group_id": group.GroupID,
+		"group_name":   group.GroupName,
+		"profile_id":   destination.Data["dwc_pid"],
+		"join_index":   group.LastJoinIndex,
 	}
+	if matchVersion == 90 {
+		eventData["aid"] = resvOK.ReceiverNewAID
+	}
+	logging.Event("group_joined", eventData)
 
 	if destination.groupPointer != nil && destination.groupPointer != group {
 		destination.removeFromGroup()
 	}
 
+	destination.Data["+joinindex"] = strconv.Itoa(group.LastJoinIndex)
+	if matchVersion == 90 {
+		destination.Data["+localplayers"] = strconv.FormatUint(uint64(reservation.LocalPlayerCount), 10)
+		destination.Data["+aid"] = strconv.FormatUint(uint64(resvOK.ReceiverNewAID), 10)
+	}
+
+	// Add player to group
 	group.players[destination] = true
 	destination.groupPointer = group
 	destination.GroupName = group.GroupName
