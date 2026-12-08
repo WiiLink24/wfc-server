@@ -473,7 +473,7 @@ func checkPayloadVersion(payloadVer string) bool {
 	// beta := verInt & 4095
 
 	for _, v := range MinimumPayloadVersions {
-		if v.major == major && minor >= v.minor {
+		if v.major >= major && minor >= v.minor {
 			return true
 		}
 	}
