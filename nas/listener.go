@@ -2,34 +2,151 @@ package nas
 
 import (
 	"bufio"
+	"bytes"
 	"errors"
 	"io"
 	"net"
 	"net/http"
-	"strings"
+	"sync"
 	"wwfc/common"
 	"wwfc/logging"
 
 	"github.com/logrusorgru/aurora/v3"
 )
 
-type httpListener struct {
-	net.Listener
+var nasReaderPool = sync.Pool{
+	New: func() any {
+		return bufio.NewReaderSize(nil, 4096)
+	},
 }
 
-type nasInConn struct {
+type readWrapperConn struct {
 	net.Conn
 	in io.Reader
 }
 
-func (c nasInConn) Read(b []byte) (int, error) { return c.in.Read(b) }
+func (c readWrapperConn) Read(b []byte) (int, error) { return c.in.Read(b) }
 
-func (c nasInConn) Close() error {
-	err := c.Conn.Close()
-	if closer, ok := c.in.(io.Closer); ok {
-		_ = closer.Close()
+type httpListener struct {
+	net.Listener
+}
+
+// nasInConn synchronously strips duplicate Host headers from the first HTTP/1.1
+// request on a connection with zero extra goroutines and zero io.Pipe overhead.
+type nasInConn struct {
+	net.Conn
+	mu       sync.Mutex
+	r        *bufio.Reader
+	readers  int
+	filtered bool
+	hostSeen bool
+	first    bool
+	pending  []byte
+	closed   bool
+}
+
+func newNasInConn(conn net.Conn) *nasInConn {
+	r := nasReaderPool.Get().(*bufio.Reader)
+	r.Reset(conn)
+	return &nasInConn{
+		Conn:  conn,
+		r:     r,
+		first: true,
 	}
-	return err
+}
+
+func isHostHeader(line []byte) bool {
+	if len(line) < 5 {
+		return false
+	}
+	return (line[0]|0x20) == 'h' &&
+		(line[1]|0x20) == 'o' &&
+		(line[2]|0x20) == 's' &&
+		(line[3]|0x20) == 't' &&
+		line[4] == ':'
+}
+
+func (c *nasInConn) emit(b, line []byte, err error) (int, error) {
+	n := copy(b, line)
+	if n < len(line) {
+		c.pending = append(c.pending[:0], line[n:]...)
+	}
+	return n, err
+}
+
+func (c *nasInConn) acquireReader() *bufio.Reader {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed || c.r == nil {
+		return nil
+	}
+	c.readers++
+	return c.r
+}
+
+func (c *nasInConn) releaseReader() {
+	c.mu.Lock()
+	c.readers--
+	c.maybeRecycleLocked()
+	c.mu.Unlock()
+}
+
+func (c *nasInConn) maybeRecycleLocked() {
+	if c.closed && c.readers == 0 && c.r != nil {
+		c.r.Reset(nil)
+		nasReaderPool.Put(c.r)
+		c.r = nil
+	}
+}
+
+func (c *nasInConn) Read(b []byte) (int, error) {
+	r := c.acquireReader()
+	if r == nil {
+		return 0, net.ErrClosed
+	}
+	defer c.releaseReader()
+
+	if len(c.pending) > 0 {
+		n := copy(b, c.pending)
+		c.pending = c.pending[n:]
+		return n, nil
+	}
+	if c.filtered {
+		return r.Read(b)
+	}
+	for {
+		line, err := r.ReadSlice('\n')
+		if c.first {
+			c.first = false
+			if !bytes.HasSuffix(line, []byte("HTTP/1.1\r\n")) {
+				c.filtered = true
+			}
+		} else if err == nil && (bytes.Equal(line, []byte("\r\n")) || bytes.Equal(line, []byte("\n"))) {
+			c.filtered = true
+		} else if err == nil && isHostHeader(line) {
+			if c.hostSeen {
+				continue
+			}
+			c.hostSeen = true
+		}
+		if err != nil {
+			c.filtered = true
+		}
+		if len(line) > 0 {
+			return c.emit(b, line, err)
+		}
+		if err != nil {
+			return 0, err
+		}
+	}
+}
+
+func (c *nasInConn) Close() error {
+	c.mu.Lock()
+	c.closed = true
+	c.maybeRecycleLocked()
+	c.mu.Unlock()
+	return c.Conn.Close()
 }
 
 func (l *httpListener) Accept() (net.Conn, error) {
@@ -38,20 +155,7 @@ func (l *httpListener) Accept() (net.Conn, error) {
 		return nil, err
 	}
 
-	pr, pw := io.Pipe()
-	go func() {
-		r := bufio.NewReader(conn)
-		if err := filterDuplicateHost(pw, r); err != nil {
-			_ = pw.CloseWithError(err)
-			return
-		}
-		_, err := io.Copy(pw, r)
-		_ = pw.CloseWithError(err)
-	}()
-	return &nasInConn{
-		Conn: conn,
-		in:   pr,
-	}, nil
+	return newNasInConn(conn), nil
 }
 
 func listenAndServe() {
@@ -77,24 +181,11 @@ func (l *tlsListener) Accept() (net.Conn, error) {
 		return nil, err
 	}
 
-	tlsConn := tlsConnection{
+	tlsConn := &tlsConnection{
 		Conn: conn,
 	}
 
-	pr, pw := io.Pipe()
-	go func() {
-		r := bufio.NewReader(&tlsConn)
-		if err := filterDuplicateHost(pw, r); err != nil {
-			_ = pw.CloseWithError(err)
-			return
-		}
-		_, err := io.Copy(pw, r)
-		_ = pw.CloseWithError(err)
-	}()
-	return &nasInConn{
-		Conn: &tlsConn,
-		in:   pr,
-	}, nil
+	return newNasInConn(tlsConn), nil
 }
 
 func listenAndServeTLS() {
@@ -112,39 +203,4 @@ func listenAndServeTLS() {
 	if err != nil && !errors.Is(err, http.ErrServerClosed) {
 		panic(err)
 	}
-}
-
-// filterDuplicateHost wraps a net.Conn and filters out duplicate Host headers from the HTTP request,
-// making the invalid requests sent by DWC acceptable to the standard library's HTTP server.
-func filterDuplicateHost(w *io.PipeWriter, r *bufio.Reader) error {
-	// Read the first line of the HTTP request
-	line, err := r.ReadString('\n')
-	_, errPipe := w.Write([]byte(line))
-	if err != nil || errPipe != nil {
-		return errPipe
-	}
-
-	// Is this an HTTP request we handle?
-	if !strings.HasSuffix(line, "HTTP/1.1\r\n") {
-		return nil
-	}
-
-	// Iterate through the HTTP headers and remove any duplicate Host headers
-	hostSeen := false
-	for errPipe == nil {
-		line, err = r.ReadString('\n')
-		if err != nil || line == "\r\n" || line == "\n" {
-			_, errPipe = w.Write([]byte(line))
-			break
-		}
-
-		if strings.HasPrefix(strings.ToLower(line), "host:") {
-			if hostSeen {
-				continue
-			}
-			hostSeen = true
-		}
-		_, errPipe = w.Write([]byte(line))
-	}
-	return errPipe
 }

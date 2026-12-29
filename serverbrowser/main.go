@@ -32,7 +32,7 @@ const (
 )
 
 var (
-	connBuffers = map[uint64]*[]byte{}
+	connBuffers = map[uint64][]byte{}
 	mutex       = deadlock.RWMutex{}
 )
 
@@ -84,75 +84,74 @@ func HandlePacket(index uint64, data []byte, address string) {
 	buffer := connBuffers[index]
 	mutex.RUnlock()
 
-	if buffer == nil {
-		buffer = &[]byte{}
-		defer func() {
-			if buffer == nil {
-				return
-			}
-
-			mutex.Lock()
-			connBuffers[index] = buffer
-			mutex.Unlock()
-		}()
-	}
-
-	if len(*buffer)+len(data) > 0x1000 {
+	if len(buffer)+len(data) > 0x1000 {
 		logging.Error(moduleName, "Buffer overflow")
 		_ = common.CloseConnection(ServerName, index)
-		buffer = nil
+		mutex.Lock()
+		delete(connBuffers, index)
+		mutex.Unlock()
 		return
 	}
 
-	*buffer = append(*buffer, data...)
+	buffer = append(buffer, data...)
 
 	// Packets can be sent in fragments, so we need to check if we have a full packet
 	// The first two bytes signify the packet size
-	if len(*buffer) < 2 {
-		return
+	for len(buffer) >= 2 {
+		packetSize := binary.BigEndian.Uint16(buffer[:2])
+		if packetSize < 3 || packetSize > 0x1000 {
+			logging.Error(moduleName, "Invalid packet size - terminating")
+			_ = common.CloseConnection(ServerName, index)
+			mutex.Lock()
+			delete(connBuffers, index)
+			mutex.Unlock()
+			return
+		}
+
+		if len(buffer) < int(packetSize) {
+			break
+		}
+
+		switch buffer[2] {
+		case ServerListRequest:
+			// logging.Info(moduleName, "Command:", aurora.Yellow("SERVER_LIST_REQUEST"))
+			handleServerListRequest(moduleName, index, address, buffer[:packetSize])
+
+		case ServerInfoRequest:
+			logging.Info(moduleName, "Command:", aurora.Yellow("SERVER_INFO_REQUEST"))
+
+		case SendMessageRequest:
+			// logging.Info(moduleName, "Command:", aurora.Yellow("SEND_MESSAGE_REQUEST"))
+			handleSendMessageRequest(moduleName, index, address, buffer[:packetSize])
+
+		case KeepaliveReply:
+			logging.Info(moduleName, "Command:", aurora.Yellow("KEEPALIVE_REPLY"))
+
+		case MapLoopRequest:
+			logging.Info(moduleName, "Command:", aurora.Yellow("MAPLOOP_REQUEST"))
+
+		case PlayerSearchRequest:
+			logging.Info(moduleName, "Command:", aurora.Yellow("PLAYER_SEARCH_REQUEST"))
+
+		default:
+			logging.Error(moduleName, "Unknown command:", aurora.Cyan(buffer[2]))
+		}
+
+		if len(buffer) > int(packetSize) {
+			remaining := copy(buffer, buffer[packetSize:])
+			buffer = buffer[:remaining]
+		} else {
+			buffer = buffer[:0]
+		}
 	}
 
-	packetSize := binary.BigEndian.Uint16((*buffer)[:2])
-	if packetSize < 3 || packetSize > 0x1000 {
-		logging.Error(moduleName, "Invalid packet size - terminating")
-		_ = common.CloseConnection(ServerName, index)
-		buffer = nil
-		return
-	}
-
-	if len(*buffer) < int(packetSize) {
-		return
-	}
-
-	switch (*buffer)[2] {
-	case ServerListRequest:
-		// logging.Info(moduleName, "Command:", aurora.Yellow("SERVER_LIST_REQUEST"))
-		handleServerListRequest(moduleName, index, address, (*buffer)[:packetSize])
-
-	case ServerInfoRequest:
-		logging.Info(moduleName, "Command:", aurora.Yellow("SERVER_INFO_REQUEST"))
-
-	case SendMessageRequest:
-		// logging.Info(moduleName, "Command:", aurora.Yellow("SEND_MESSAGE_REQUEST"))
-		handleSendMessageRequest(moduleName, index, address, (*buffer)[:packetSize])
-
-	case KeepaliveReply:
-		logging.Info(moduleName, "Command:", aurora.Yellow("KEEPALIVE_REPLY"))
-
-	case MapLoopRequest:
-		logging.Info(moduleName, "Command:", aurora.Yellow("MAPLOOP_REQUEST"))
-
-	case PlayerSearchRequest:
-		logging.Info(moduleName, "Command:", aurora.Yellow("PLAYER_SEARCH_REQUEST"))
-
-	default:
-		logging.Error(moduleName, "Unknown command:", aurora.Cyan((*buffer)[2]))
-	}
-
-	if len(*buffer) > int(packetSize) {
-		*buffer = (*buffer)[packetSize:]
+	if len(buffer) == 0 {
+		mutex.Lock()
+		delete(connBuffers, index)
+		mutex.Unlock()
 	} else {
-		*buffer = []byte{}
-		buffer = nil
+		mutex.Lock()
+		connBuffers[index] = buffer
+		mutex.Unlock()
 	}
 }

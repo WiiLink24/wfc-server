@@ -1,12 +1,18 @@
 package logging
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"reflect"
 	"strings"
+	"time"
 )
+
+var webhookHTTPClient = &http.Client{
+	Timeout: 10 * time.Second,
+}
 
 type WebhookAuthorConfig struct {
 	Name string `xml:",chardata"`
@@ -61,16 +67,22 @@ func (w WebhookConfig) ReportEvent(eventType string, eventData map[string]any) {
 		embed.Author = webhookAuthor{Name: w.Author.Name, URL: w.Author.URL}
 	}
 
+	var desc strings.Builder
 	for key, value := range eventData {
-		embed.Description += "- " + key + "\n" + encodeWebhookValue(value) + "\n"
+		desc.WriteString("- ")
+		desc.WriteString(key)
+		desc.WriteByte('\n')
+		desc.WriteString(encodeWebhookValue(value))
+		desc.WriteByte('\n')
 	}
+	embed.Description = desc.String()
 
 	// Send HTTP POST request
 	jsonData, err := json.Marshal(webhookPayload{Embeds: []webhookEmbed{embed}})
 	if err != nil {
 		panic(err)
 	}
-	resp, err := http.Post(w.URL, "application/json", strings.NewReader(string(jsonData)))
+	resp, err := webhookHTTPClient.Post(w.URL, "application/json", bytes.NewReader(jsonData))
 	if err != nil {
 		Error("LOGGING", "Failed to send webhook request:", err)
 		return

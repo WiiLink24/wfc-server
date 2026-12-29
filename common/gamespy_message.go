@@ -2,7 +2,6 @@ package common
 
 import (
 	"errors"
-	"fmt"
 	"strconv"
 	"strings"
 )
@@ -19,26 +18,27 @@ var (
 )
 
 func parseGameSpyMessage(msg string, gameStats bool) ([]GameSpyCommand, error) {
-	if !strings.Contains(msg, `\final\`) {
+	finalIdx := strings.Index(msg, `\final\`)
+	if finalIdx == -1 {
 		return nil, ErrInvalidGameSpyCommand
 	}
 
-	var commands []GameSpyCommand
-	for len(msg) > 0 && string(msg[0]) == `\` && strings.Contains(msg, `\final\`) {
+	commands := make([]GameSpyCommand, 0, 1)
+	for len(msg) > 0 && msg[0] == '\\' && finalIdx != -1 {
 		foundCommand := false
 		g := GameSpyCommand{
-			OtherValues: map[string]string{},
+			OtherValues: make(map[string]string, 8),
 		}
 
-		for len(msg) > 0 && string(msg[0]) == `\` {
-			keyEnd := strings.Index(msg[1:], `\`) + 1
-			if keyEnd < 2 {
+		for len(msg) > 0 && msg[0] == '\\' {
+			relKeyEnd := strings.IndexByte(msg[1:], '\\')
+			if relKeyEnd < 1 {
 				return nil, ErrInvalidGameSpyCommand
 			}
 
-			key := msg[1:keyEnd]
+			key := msg[1 : relKeyEnd+1]
 			value := ""
-			msg = msg[keyEnd+1:]
+			msg = msg[relKeyEnd+2:]
 
 			if key == "final" {
 				// We are done.
@@ -46,11 +46,12 @@ func parseGameSpyMessage(msg string, gameStats bool) ([]GameSpyCommand, error) {
 			}
 
 			if gameStats && key == "data" {
-				if g.OtherValues["length"] == "" {
+				lenStr := g.OtherValues["length"]
+				if lenStr == "" {
 					return nil, ErrNoGameStatsDataLength
 				}
 
-				dataLength, err := strconv.Atoi(g.OtherValues["length"])
+				dataLength, err := strconv.Atoi(lenStr)
 				if err != nil {
 					return nil, err
 				}
@@ -64,11 +65,10 @@ func parseGameSpyMessage(msg string, gameStats bool) ([]GameSpyCommand, error) {
 				if msg[0] == '\\' {
 					msg = msg[1:]
 				}
-			} else if strings.Contains(msg, `\`) {
-				if msg[0] != '\\' {
-					valueEnd := strings.Index(msg[1:], `\`)
-					value = msg[:valueEnd+1]
-					msg = msg[valueEnd+1:]
+			} else if nextSlash := strings.IndexByte(msg, '\\'); nextSlash != -1 {
+				if nextSlash > 0 {
+					value = msg[:nextSlash]
+					msg = msg[nextSlash:]
 				}
 			} else {
 				// We have most likely reached the end of the line.
@@ -86,6 +86,11 @@ func parseGameSpyMessage(msg string, gameStats bool) ([]GameSpyCommand, error) {
 		}
 
 		commands = append(commands, g)
+		if len(msg) > 0 {
+			finalIdx = strings.Index(msg, `\final\`)
+		} else {
+			finalIdx = -1
+		}
 	}
 
 	return commands, nil
@@ -100,21 +105,44 @@ func ParseGameStatsMessage(msg string) ([]GameSpyCommand, error) {
 }
 
 func CreateGameSpyMessage(command GameSpyCommand) string {
-	query := ""
-	endQuery := ""
+	size := len(`\final\`)
+	if command.Command != "" {
+		size += 2 + len(command.Command) + len(command.CommandValue)
+	}
 	for k, v := range command.OtherValues {
-		if command.Command == "getpdr" && k == "data" {
-			endQuery += fmt.Sprintf(`\%s\%s`, k, v)
-		} else {
-			query += fmt.Sprintf(`\%s\%s`, k, v)
-		}
+		size += 2 + len(k) + len(v)
 	}
 
-	query += endQuery
+	var b strings.Builder
+	b.Grow(size)
 
 	if command.Command != "" {
-		query = fmt.Sprintf(`\%s\%s%s`, command.Command, command.CommandValue, query)
+		b.WriteByte('\\')
+		b.WriteString(command.Command)
+		b.WriteByte('\\')
+		b.WriteString(command.CommandValue)
 	}
 
-	return query + `\final\`
+	hasEndData := false
+	endData := ""
+	isGetPDR := command.Command == "getpdr"
+	for k, v := range command.OtherValues {
+		if isGetPDR && k == "data" {
+			hasEndData = true
+			endData = v
+			continue
+		}
+		b.WriteByte('\\')
+		b.WriteString(k)
+		b.WriteByte('\\')
+		b.WriteString(v)
+	}
+
+	if hasEndData {
+		b.WriteString(`\data\`)
+		b.WriteString(endData)
+	}
+
+	b.WriteString(`\final\`)
+	return b.String()
 }

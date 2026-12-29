@@ -8,6 +8,7 @@ import (
 
 	"github.com/jackc/pgconn"
 	"github.com/jackc/pgerrcode"
+	"github.com/jackc/pgx/v4"
 	"github.com/jackc/pgx/v4/pgxpool"
 )
 
@@ -106,24 +107,34 @@ func (c *Connection) GetSakeRecords(gameId int, ownerIds []int32, tableId string
 	}
 
 	query := getSakeRecordsQuery
+	var records []SakeRecord
 	if filterExpr != "" {
 		tree, err := filter.Parse(filterExpr)
 		if err != nil {
 			return nil, err
 		}
 
-		var filterQuery string
 		err = c.pool.AcquireFunc(c.ctx, func(conn *pgxpool.Conn) error {
-			filterQuery, err = createSqlFilter(conn.Conn().PgConn(), tree)
+			filterQuery, err := createSqlFilter(conn.Conn().PgConn(), tree)
+			if err != nil {
+				return err
+			}
+
+			// This filter has been entirely rewritten by our filter code,
+			// based on the expression supplied by the user. This should be safe!!!
+			rows, err := conn.Query(c.ctx, query+" AND ("+filterQuery+")", gameId, tableId, ownerIds, recordIds)
+			if err != nil {
+				return err
+			}
+			defer rows.Close()
+
+			records, err = scanSakeRecords(rows, gameId, tableId)
 			return err
 		})
 		if err != nil {
 			return nil, err
 		}
-
-		// This filter has been entirely rewritten by our filter code,
-		// based on the expression supplied by the user. This should be safe!!!
-		query += " AND (" + filterQuery + ")"
+		return records, nil
 	}
 
 	rows, err := c.pool.Query(c.ctx, query, gameId, tableId, ownerIds, recordIds)
@@ -132,6 +143,10 @@ func (c *Connection) GetSakeRecords(gameId int, ownerIds []int32, tableId string
 	}
 	defer rows.Close()
 
+	return scanSakeRecords(rows, gameId, tableId)
+}
+
+func scanSakeRecords(rows pgx.Rows, gameId int, tableId string) ([]SakeRecord, error) {
 	var records []SakeRecord
 	for rows.Next() {
 		record := SakeRecord{
@@ -150,7 +165,9 @@ func (c *Connection) GetSakeRecords(gameId int, ownerIds []int32, tableId string
 
 		records = append(records, record)
 	}
-
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
 	return records, nil
 }
 

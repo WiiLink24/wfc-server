@@ -32,7 +32,8 @@ const (
 )
 
 var (
-	ghostDataFilterRegex = regexp.MustCompile(`^course = ([1-9]\d?|0) and gameid = 1687 and time < ([1-9][0-9]{0,5})$`)
+	ghostDataFilterRegex       = regexp.MustCompile(`^course = ([1-9]\d?|0) and gameid = 1687 and time < ([1-9][0-9]{0,5})$`)
+	storedGhostDataFilterRegex = regexp.MustCompile(`^course = ([1-9]\d?|0) and gameid = 1687(?: and region = ([1-7]))?$`)
 )
 
 func getMarioKartWiiGhostDataRecord(moduleName string, request StorageRequestCommon) ([]database.SakeRecord, bool) {
@@ -136,7 +137,7 @@ func getMarioKartWiiStoredGhostDataRecord(moduleName string, request StorageRequ
 		return []database.SakeRecord{}, false
 	}
 
-	match := regexp.MustCompile(`^course = ([1-9]\d?|0) and gameid = 1687(?: and region = ([1-7]))?$`).FindStringSubmatch(request.Filter)
+	match := storedGhostDataFilterRegex.FindStringSubmatch(request.Filter)
 	if match == nil {
 		logging.Error(moduleName, "mariokartwii/StoredGhostData: Invalid filter string:", aurora.Cyan(request.Filter))
 		return []database.SakeRecord{}, false

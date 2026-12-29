@@ -36,4 +36,19 @@ func (c *Connection) UpdateTables() {
 		ADD IF NOT EXISTS upload_time timestamp without time zone;
 	
 	`)
+
+	// Performance indexes for login/ban lookups, MKW leaderboards/ghosts, and Sake queries.
+	indexes := []string{
+		`CREATE INDEX IF NOT EXISTS idx_users_user_id_gsbrcd ON public.users (user_id, gsbrcd)`,
+		`CREATE INDEX IF NOT EXISTS idx_users_ng_device_id_gin ON public.users USING gin (ng_device_id) WHERE allow_default_keys = false`,
+		`CREATE INDEX IF NOT EXISTS idx_users_has_ban_last_ip ON public.users (last_ip_address) WHERE has_ban = true`,
+		`CREATE INDEX IF NOT EXISTS idx_users_has_ban_profile_id ON public.users (profile_id) WHERE has_ban = true`,
+		`CREATE INDEX IF NOT EXISTS idx_mkw_sake_course_score ON public.mario_kart_wii_sake (courseid, score ASC)`,
+		`CREATE INDEX IF NOT EXISTS idx_mkw_sake_region_course_score ON public.mario_kart_wii_sake (regionid, courseid, score ASC)`,
+		`CREATE INDEX IF NOT EXISTS idx_sake_records_game_table_owner ON public.sake_records (game_id, table_id, owner_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_sake_records_owner_id ON public.sake_records (owner_id)`,
+	}
+	for _, stmt := range indexes {
+		_, _ = c.pool.Exec(c.ctx, stmt)
+	}
 }

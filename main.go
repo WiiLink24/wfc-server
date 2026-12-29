@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -31,10 +32,11 @@ import (
 )
 
 var (
-	config = common.GetConfig()
+	config common.Config
 )
 
 func main() {
+	config = common.GetConfig()
 	logging.SetLevel(*config.LogLevel)
 
 	args := os.Args[1:]
@@ -143,6 +145,11 @@ func backendMain(noSignal, noReload bool) {
 	}()
 
 	logging.Notice("BACKEND", "Listening on", aurora.BrightCyan(address))
+
+	// Start fast binary IPC receive loop if connected.
+	if stream := common.GetIPCFrontend(); stream != nil {
+		startBackendIPCWorker(stream)
+	}
 
 	common.ShouldNotError(common.Ready())
 
@@ -266,10 +273,86 @@ func (r *RPCPacket) Shutdown(stateUuid string, _ *struct{}) error {
 	return nil
 }
 
+// startBackendIPCWorker reads binary frames from the frontend stream and dispatches
+// them to a fixed pool of workers sharded by connection index to preserve per-connection
+// ordering without spawning a goroutine per packet.
+func startBackendIPCWorker(stream *common.IPCStream) {
+	numWorkers := max(runtime.GOMAXPROCS(0), 4)
+	chans := make([]chan common.IPCFrame, numWorkers)
+	for i := range chans {
+		ch := make(chan common.IPCFrame, 256)
+		chans[i] = ch
+		go func(c <-chan common.IPCFrame) {
+			for frame := range c {
+				dispatchBackendFrame(frame)
+			}
+		}(ch)
+	}
+
+	go func() {
+		defer func() {
+			for _, ch := range chans {
+				close(ch)
+			}
+		}()
+		for {
+			frame, err := stream.ReadFrame()
+			if err != nil {
+				return
+			}
+			chans[frame.Index%uint64(numWorkers)] <- frame
+		}
+	}()
+}
+
+func dispatchBackendFrame(frame common.IPCFrame) {
+	switch frame.Type {
+	case common.IPCNewConn:
+		switch frame.ServerID {
+		case common.ServerIDServerBrowser:
+			serverbrowser.NewConnection(frame.Index, frame.Address)
+		case common.ServerIDGPCM:
+			gpcm.NewConnection(frame.Index, frame.Address)
+		case common.ServerIDGPSP:
+			gpsp.NewConnection(frame.Index, frame.Address)
+		case common.ServerIDGameStats:
+			gamestats.NewConnection(frame.Index, frame.Address)
+		}
+	case common.IPCPacket:
+		switch frame.ServerID {
+		case common.ServerIDServerBrowser:
+			serverbrowser.HandlePacket(frame.Index, frame.Data, frame.Address)
+		case common.ServerIDGPCM:
+			gpcm.HandlePacket(frame.Index, frame.Data)
+		case common.ServerIDGPSP:
+			gpsp.HandlePacket(frame.Index, frame.Data)
+		case common.ServerIDGameStats:
+			gamestats.HandlePacket(frame.Index, frame.Data)
+		}
+	case common.IPCCloseConn:
+		switch frame.ServerID {
+		case common.ServerIDServerBrowser:
+			serverbrowser.CloseConnection(frame.Index)
+		case common.ServerIDGPCM:
+			gpcm.CloseConnection(frame.Index)
+		case common.ServerIDGPSP:
+			gpsp.CloseConnection(frame.Index)
+		case common.ServerIDGameStats:
+			gamestats.CloseConnection(frame.Index)
+		}
+	}
+}
+
 type serverInfo struct {
 	rpcName  string
+	serverID byte
 	protocol string
 	port     int
+}
+
+type connShard struct {
+	mu    sync.RWMutex
+	conns map[uint64]net.Conn
 }
 
 type RPCFrontendPacket struct {
@@ -289,10 +372,54 @@ var (
 	backendReady = make(chan struct{})
 	frontendUuid string
 
-	connections = map[string]map[uint64]*net.Conn{}
+	connShards [5]connShard
+
+	ipcDataAddr string
+	ipcStream   atomic.Pointer[common.IPCStream]
+
+	frontendReadBufPool = sync.Pool{
+		New: func() any {
+			buf := make([]byte, 4096)
+			return &buf
+		},
+	}
 
 	integrated = false
 )
+
+func getConnShard(serverID byte) *connShard {
+	if serverID == 0 || int(serverID) >= len(connShards) {
+		return nil
+	}
+	return &connShards[serverID]
+}
+
+func lookupConn(shard *connShard, index uint64) net.Conn {
+	shard.mu.RLock()
+	conn := shard.conns[index]
+	shard.mu.RUnlock()
+	return conn
+}
+
+func forwardIPC(streamFn func(*common.IPCStream) error, method string, pkt RPCPacket) error {
+	rpcMutex.Lock()
+	rpcBusyCount.Add(1)
+	stream := ipcStream.Load()
+	rpcMutex.Unlock()
+	defer rpcBusyCount.Done()
+	if stream != nil {
+		return streamFn(stream)
+	}
+	return rpcClient.Call(method, pkt, nil)
+}
+
+func getConnShardByName(name string) *connShard {
+	id, err := common.ServerNameToID(name)
+	if err != nil {
+		return nil
+	}
+	return &connShards[id]
+}
 
 // frontendMain starts the backend process and communicates with it using RPC
 func frontendMain(noSignal, noBackend bool) {
@@ -324,14 +451,14 @@ func frontendMain(noSignal, noBackend bool) {
 	}
 
 	servers := []serverInfo{
-		{rpcName: "serverbrowser", protocol: "tcp", port: 28910},
-		{rpcName: "gpcm", protocol: "tcp", port: 29900},
-		{rpcName: "gpsp", protocol: "tcp", port: 29901},
-		{rpcName: "gamestats", protocol: "tcp", port: 29920},
+		{rpcName: "serverbrowser", serverID: common.ServerIDServerBrowser, protocol: "tcp", port: 28910},
+		{rpcName: "gpcm", serverID: common.ServerIDGPCM, protocol: "tcp", port: 29900},
+		{rpcName: "gpsp", serverID: common.ServerIDGPSP, protocol: "tcp", port: 29901},
+		{rpcName: "gamestats", serverID: common.ServerIDGameStats, protocol: "tcp", port: 29920},
 	}
 
 	for _, server := range servers {
-		connections[server.rpcName] = map[uint64]*net.Conn{}
+		connShards[server.serverID].conns = map[uint64]net.Conn{}
 		go frontendListen(server)
 	}
 
@@ -377,6 +504,31 @@ func startFrontendServer() {
 
 	logging.Notice("FRONTEND", "Listening on", aurora.BrightCyan(address))
 
+	// Start dedicated fast binary IPC listener on an ephemeral port on the same host.
+	host, _, splitErr := net.SplitHostPort(address)
+	if splitErr != nil {
+		host = "127.0.0.1"
+	}
+	dl, derr := net.Listen("tcp", net.JoinHostPort(host, "0"))
+	if derr != nil {
+		logging.Error("FRONTEND", "Failed to start binary IPC listener:", derr)
+	} else {
+		ipcDataAddr = dl.Addr().String()
+		go func() {
+			for {
+				conn, err := dl.Accept()
+				if err != nil {
+					continue
+				}
+				stream := common.NewIPCStream(conn)
+				if old := ipcStream.Swap(stream); old != nil {
+					_ = old.Close()
+				}
+				go serveFrontendIPC(stream)
+			}
+		}()
+	}
+
 	go func() {
 		for {
 			conn, err := l.Accept()
@@ -388,6 +540,39 @@ func startFrontendServer() {
 			go rpc.ServeConn(conn)
 		}
 	}()
+}
+
+// GetDataAddress returns the TCP address for the fast binary IPC stream.
+func (r *RPCFrontendPacket) GetDataAddress(_ struct{}, addr *string) error {
+	*addr = ipcDataAddr
+	return nil
+}
+
+func serveFrontendIPC(stream *common.IPCStream) {
+	for {
+		frame, err := stream.ReadFrame()
+		if err != nil {
+			ipcStream.CompareAndSwap(stream, nil)
+			_ = stream.Close()
+			return
+		}
+
+		shard := getConnShard(frame.ServerID)
+		if shard == nil {
+			continue
+		}
+
+		switch frame.Type {
+		case common.IPCSendPacket:
+			if conn := lookupConn(shard, frame.Index); conn != nil {
+				_, _ = conn.Write(frame.Data)
+			}
+		case common.IPCBackendCloseConn:
+			if conn := lookupConn(shard, frame.Index); conn != nil {
+				_ = conn.Close()
+			}
+		}
+	}
 }
 
 // startBackendProcess starts the backend process and (optionally) waits for the RPC server to start.
@@ -484,27 +669,33 @@ func handleConnection(server serverInfo, conn net.Conn, index uint64) {
 		_ = conn.Close()
 	}()
 
-	rpcMutex.Lock()
-	rpcBusyCount.Add(1)
-	pConn := &conn
-	connections[server.rpcName][index] = pConn
-	rpcMutex.Unlock()
+	remoteAddr := conn.RemoteAddr().String()
+	shard := getConnShard(server.serverID)
 
-	err := rpcClient.Call("RPCPacket.NewConnection", RPCPacket{Server: server.rpcName, Index: index, Address: conn.RemoteAddr().String(), Data: []byte{}}, nil)
+	shard.mu.Lock()
+	shard.conns[index] = conn
+	shard.mu.Unlock()
 
-	rpcBusyCount.Done()
+	err := forwardIPC(
+		func(s *common.IPCStream) error { return s.WriteNewConn(server.serverID, index, remoteAddr) },
+		"RPCPacket.NewConnection",
+		RPCPacket{Server: server.rpcName, Index: index, Address: remoteAddr, Data: []byte{}},
+	)
 
 	if err != nil {
 		logging.Error("FRONTEND", "Failed to forward new connection to backend:", err)
 
-		rpcMutex.Lock()
-		delete(connections[server.rpcName], index)
-		rpcMutex.Unlock()
+		shard.mu.Lock()
+		delete(shard.conns, index)
+		shard.mu.Unlock()
 		return
 	}
 
+	bufPtr := frontendReadBufPool.Get().(*[]byte)
+	buffer := *bufPtr
+	defer frontendReadBufPool.Put(bufPtr)
+
 	for {
-		buffer := make([]byte, 1024)
 		n, err := conn.Read(buffer)
 		if err != nil {
 			break
@@ -514,14 +705,11 @@ func handleConnection(server serverInfo, conn net.Conn, index uint64) {
 			continue
 		}
 
-		rpcMutex.Lock()
-		rpcBusyCount.Add(1)
-		rpcMutex.Unlock()
-
-		// Forward the packet to the backend
-		err = rpcClient.Call("RPCPacket.HandlePacket", RPCPacket{Server: server.rpcName, Index: index, Address: conn.RemoteAddr().String(), Data: buffer[:n]}, nil)
-
-		rpcBusyCount.Done()
+		err = forwardIPC(
+			func(s *common.IPCStream) error { return s.WritePacket(server.serverID, index, remoteAddr, buffer[:n]) },
+			"RPCPacket.HandlePacket",
+			RPCPacket{Server: server.rpcName, Index: index, Address: remoteAddr, Data: buffer[:n]},
+		)
 
 		if err != nil {
 			logging.Error("FRONTEND", "Failed to forward packet to backend:", err)
@@ -532,19 +720,19 @@ func handleConnection(server serverInfo, conn net.Conn, index uint64) {
 		}
 	}
 
-	rpcMutex.Lock()
-	if connections[server.rpcName][index] != pConn {
-		rpcMutex.Unlock()
+	shard.mu.Lock()
+	if shard.conns[index] != conn {
+		shard.mu.Unlock()
 		return
 	}
+	delete(shard.conns, index)
+	shard.mu.Unlock()
 
-	rpcBusyCount.Add(1)
-	delete(connections[server.rpcName], index)
-	rpcMutex.Unlock()
-
-	err = rpcClient.Call("RPCPacket.CloseConnection", RPCPacket{Server: server.rpcName, Index: index, Address: conn.RemoteAddr().String(), Data: []byte{}}, nil)
-
-	rpcBusyCount.Done()
+	err = forwardIPC(
+		func(s *common.IPCStream) error { return s.WriteCloseConn(server.serverID, index) },
+		"RPCPacket.CloseConnection",
+		RPCPacket{Server: server.rpcName, Index: index, Address: remoteAddr, Data: []byte{}},
+	)
 
 	if err != nil {
 		logging.Error("FRONTEND", "Failed to forward close connection to backend:", err)
@@ -556,30 +744,29 @@ func handleConnection(server serverInfo, conn net.Conn, index uint64) {
 
 // RPCFrontendPacket.SendPacket is called by the backend to send a packet to a connection
 func (r *RPCFrontendPacket) SendPacket(args RPCFrontendPacket, _ *struct{}) error {
-	rpcMutex.Lock()
-	defer rpcMutex.Unlock()
-
-	conn := connections[args.Server][args.Index]
+	shard := getConnShardByName(args.Server)
+	if shard == nil {
+		return common.ErrFrontendBadIndex
+	}
+	conn := lookupConn(shard, args.Index)
 	if conn == nil {
 		return common.ErrFrontendBadIndex
 	}
-
-	_, err := (*conn).Write(args.Data)
-
+	_, err := conn.Write(args.Data)
 	return err
 }
 
 // RPCFrontendPacket.CloseConnection is called by the backend to close a connection
 func (r *RPCFrontendPacket) CloseConnection(args RPCFrontendPacket, _ *struct{}) error {
-	rpcMutex.Lock()
-	defer rpcMutex.Unlock()
-
-	conn := connections[args.Server][args.Index]
+	shard := getConnShardByName(args.Server)
+	if shard == nil {
+		return common.ErrFrontendBadIndex
+	}
+	conn := lookupConn(shard, args.Index)
 	if conn == nil {
 		return common.ErrFrontendBadIndex
 	}
-
-	return (*conn).Close()
+	return conn.Close()
 }
 
 // RPCFrontendPacket.ReloadBackend is called by an external program to reload the backend
@@ -637,11 +824,14 @@ func (r *RPCFrontendPacket) VerifyState(uuid string, reload *bool) error {
 		logging.Notice("FRONTEND", "VerifyState: Resetting all connections")
 
 		// Close all connections
-		for _, server := range connections {
-			for index, conn := range server {
-				_ = (*conn).Close()
-				delete(server, index)
+		for i := range connShards {
+			shard := &connShards[i]
+			shard.mu.Lock()
+			for index, conn := range shard.conns {
+				_ = conn.Close()
+				delete(shard.conns, index)
 			}
+			shard.mu.Unlock()
 		}
 
 		*reload = false

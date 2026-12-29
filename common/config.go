@@ -3,9 +3,8 @@ package common
 import (
 	"encoding/xml"
 	"os"
+	"sync"
 	"wwfc/logging"
-
-	"github.com/linkdata/deadlock"
 )
 
 type Config struct {
@@ -59,19 +58,16 @@ type EventReportingConfig struct {
 }
 
 var (
-	config       Config
-	configLoaded bool
-	cmutex       = deadlock.Mutex{}
+	config     Config
+	configOnce sync.Once
 )
 
 func GetConfig() Config {
-	cmutex.Lock()
-	defer cmutex.Unlock()
+	configOnce.Do(loadConfig)
+	return config
+}
 
-	if configLoaded {
-		return config
-	}
-
+func loadConfig() {
 	data, err := os.ReadFile("config.xml")
 	if err != nil {
 		panic(err)
@@ -143,10 +139,6 @@ func GetConfig() Config {
 	} else if config.AllowMultipleDeviceIDs != "SameIPAddress" {
 		config.AllowMultipleDeviceIDs = "never"
 	}
-
-	configLoaded = true
-
-	return config
 }
 
 func (c Config) RegisterWebhooks() {

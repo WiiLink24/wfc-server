@@ -3,11 +3,11 @@ package qr2
 import (
 	"bytes"
 	"encoding/binary"
-	"fmt"
 	"net"
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"wwfc/common"
 	"wwfc/logging"
@@ -16,16 +16,24 @@ import (
 	"gvisor.dev/gvisor/pkg/sleep"
 )
 
+var exploitCache sync.Map
+
 func printHex(data []byte) string {
-	logMsg := ""
+	if !logging.IsLevelEnabled(2) {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(len(data) * 3)
+	const hexChars = "0123456789abcdef"
 	for i := 0; i < len(data); i++ {
 		if (i % 32) == 0 {
-			logMsg += "\n"
+			b.WriteByte('\n')
 		}
-		logMsg += fmt.Sprintf("%02x ", data[i])
+		b.WriteByte(hexChars[data[i]>>4])
+		b.WriteByte(hexChars[data[i]&0xf])
+		b.WriteByte(' ')
 	}
-
-	return logMsg
+	return b.String()
 }
 
 func SendClientMessage(senderIP string, destSearchID uint64, message []byte) {
@@ -36,7 +44,7 @@ func SendClientMessage(senderIP string, destSearchID uint64, message []byte) {
 	var receiver *Session
 
 	useSearchID := destSearchID < (1 << 24)
-	mutex.Lock()
+	mutex.RLock()
 	if useSearchID {
 		receiver = sessionBySearchID[destSearchID]
 	} else {
@@ -45,17 +53,17 @@ func SendClientMessage(senderIP string, destSearchID uint64, message []byte) {
 	}
 
 	if receiver == nil || !receiver.Authenticated {
-		mutex.Unlock()
+		mutex.RUnlock()
 		logging.Error(moduleName, "Destination", aurora.Cyan(destSearchID), "does not exist")
 		return
 	}
 
 	if destPid, ok := receiver.Data["dwc_pid"]; !ok || destPid == "" {
-		mutex.Unlock()
+		mutex.RUnlock()
 		logging.Error(moduleName, "Destination", aurora.Cyan(destSearchID), "has no profile ID")
 		return
 	}
-	mutex.Unlock()
+	mutex.RUnlock()
 
 	login := receiver.login
 	if login == nil || !login.DeviceAuthenticated {
@@ -99,9 +107,9 @@ func SendClientMessage(senderIP string, destSearchID uint64, message []byte) {
 		qr2IP := binary.BigEndian.Uint32(message[0x0C:0x10])
 		qr2Port := binary.LittleEndian.Uint16(message[0x0A:0x0C])
 
-		mutex.Lock()
+		mutex.RLock()
 		sender = sessions[(uint64(qr2Port)<<32)|uint64(qr2IP)]
-		mutex.Unlock()
+		mutex.RUnlock()
 		if sender == nil || !sender.Authenticated {
 			logging.Error(moduleName, "Session does not exist with QR2 IP and port")
 			return
@@ -118,13 +126,13 @@ func SendClientMessage(senderIP string, destSearchID uint64, message []byte) {
 			return
 		}
 
-		mutex.Lock()
+		mutex.RLock()
 		if sender.Data["gamename"] != receiver.Data["gamename"] {
-			mutex.Unlock()
+			mutex.RUnlock()
 			logging.Error(moduleName, "Sender and receiver are not playing the same game")
 			return
 		}
-		mutex.Unlock()
+		mutex.RUnlock()
 
 		var ok bool
 		matchData, ok = common.DecodeMatchCommand(message[8], message[0x14:], version)
@@ -193,13 +201,13 @@ func SendClientMessage(senderIP string, destSearchID uint64, message []byte) {
 		}
 
 		if message[8] == common.MatchTellAddr {
-			mutex.Lock()
+			mutex.RLock()
 			if sender.Data["publicip"] != receiver.Data["publicip"] {
-				mutex.Unlock()
+				mutex.RUnlock()
 				logging.Error(moduleName, "TELL_ADDR: Public IP does not match receiver")
 				return
 			}
-			mutex.Unlock()
+			mutex.RUnlock()
 
 			if matchData.TellAddr.LocalPort < 1024 {
 				logging.Error(moduleName, "TELL_ADDR: Local port is reserved")
@@ -233,11 +241,7 @@ func SendClientMessage(senderIP string, destSearchID uint64, message []byte) {
 
 	destSessionID, packetCount, destAddr := processClientMessage(moduleName, sender, receiver, message, isNatnegPacket, matchData)
 
-	payload := createResponseHeader(ClientMessageRequest, destSessionID)
-
-	payload = append(payload, []byte{0, 0, 0, 0}...)
-	binary.BigEndian.PutUint32(payload[len(payload)-4:], packetCount)
-	payload = append(payload, message...)
+	payload := buildClientMessagePayload(destSessionID, packetCount, message)
 
 	receiver.messageMutex.Lock()
 	defer receiver.messageMutex.Unlock()
@@ -255,11 +259,14 @@ func SendClientMessage(senderIP string, destSearchID uint64, message []byte) {
 	timeWaker := sleep.Waker{}
 	s.AddWaker(&timeWaker)
 
+	timer := time.AfterFunc(1*time.Second, func() {
+		timeWaker.Assert()
+	})
+	defer timer.Stop()
+
 	timeOutCount := 0
 	for {
-		time.AfterFunc(1*time.Second, func() {
-			timeWaker.Assert()
-		})
+		timer.Reset(1 * time.Second)
 
 		_, err := masterConn.WriteTo(payload, &destAddr)
 		if err != nil {
@@ -371,20 +378,39 @@ func processClientMessage(moduleName string, sender, receiver *Session, message 
 	return
 }
 
+func buildClientMessagePayload(sessionID, packetCount uint32, body []byte) []byte {
+	payload := make([]byte, 11+len(body))
+	var hdr [7]byte
+	writeResponseHeader(&hdr, ClientMessageRequest, sessionID)
+	copy(payload[0:7], hdr[:])
+	binary.BigEndian.PutUint32(payload[7:11], packetCount)
+	copy(payload[11:], body)
+	return payload
+}
+
 func sendClientExploit(moduleName string, sessionCopy Session) {
-	if len(sessionCopy.login.GameCode) != 4 || !common.IsUppercaseAlphanumeric(sessionCopy.login.GameCode) {
-		logging.Error(moduleName, "Invalid game code:", aurora.Cyan(sessionCopy.login.GameCode))
+	gameCode := sessionCopy.login.GameCode
+	if len(gameCode) != 4 || !common.IsUppercaseAlphanumeric(gameCode) {
+		logging.Error(moduleName, "Invalid game code:", aurora.Cyan(gameCode))
 		return
 	}
 
-	exploit, err := os.ReadFile("payload/sbcm/" + "payload." + sessionCopy.login.GameCode + ".bin")
-	if err != nil {
-		logging.Error(moduleName, "Error reading exploit file", aurora.Cyan(sessionCopy.login.GameCode), "-", err.Error())
-		return
+	var exploit []byte
+	if cached, ok := exploitCache.Load(gameCode); ok {
+		exploit = cached.([]byte)
+	} else {
+		var err error
+		exploit, err = os.ReadFile("payload/sbcm/" + "payload." + gameCode + ".bin")
+		if err != nil {
+			logging.Error(moduleName, "Error reading exploit file", aurora.Cyan(gameCode), "-", err.Error())
+			return
+		}
+		exploitCache.Store(gameCode, exploit)
 	}
 
+	lookupAddr := makeLookupAddrUDP(&sessionCopy.Addr)
 	mutex.Lock()
-	session, sessionExists := sessions[makeLookupAddr(sessionCopy.Addr.String())]
+	session, sessionExists := sessions[lookupAddr]
 	if !sessionExists {
 		mutex.Unlock()
 		logging.Error(moduleName, "Session not found")
@@ -396,14 +422,11 @@ func sendClientExploit(moduleName string, sessionCopy Session) {
 	mutex.Unlock()
 
 	// Now send the exploit
-	payload := createResponseHeader(ClientMessageRequest, sessionCopy.SessionID)
-	payload = append(payload, []byte{0, 0, 0, 0}...)
-	binary.BigEndian.PutUint32(payload[len(payload)-4:], packetCount)
-	payload = append(payload, exploit[0xB:]...)
+	payload := buildClientMessagePayload(sessionCopy.SessionID, packetCount, exploit[0xB:])
 
 	go func() {
 		for i := 0; i < 10; i++ {
-			_, err = masterConn.WriteTo(payload, &sessionCopy.Addr)
+			_, err := masterConn.WriteTo(payload, &sessionCopy.Addr)
 			if err != nil {
 				logging.Error(moduleName, "Error sending message:", err.Error())
 			}
@@ -411,14 +434,14 @@ func sendClientExploit(moduleName string, sessionCopy Session) {
 			// Resend the message if no ack after 2 seconds
 			time.Sleep(2 * time.Second)
 
-			mutex.Lock()
-			session, sessionExists := sessions[makeLookupAddr(sessionCopy.Addr.String())]
+			mutex.RLock()
+			session, sessionExists := sessions[lookupAddr]
 			if !sessionExists || session.ExploitReceived || session.login == nil || !session.login.NeedsExploit {
-				mutex.Unlock()
+				mutex.RUnlock()
 				return
 			}
 
-			mutex.Unlock()
+			mutex.RUnlock()
 			logging.Notice(moduleName, "Resending SBCM exploit to DNS patcher client")
 		}
 

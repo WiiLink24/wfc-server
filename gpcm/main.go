@@ -1,6 +1,7 @@
 package gpcm
 
 import (
+	"bytes"
 	"encoding/gob"
 	"os"
 	"strings"
@@ -211,28 +212,20 @@ func HandlePacket(index uint64, data []byte) {
 	session.ReadBuffer = append(session.ReadBuffer, data...)
 
 	// Packets can be received in fragments, so make sure we're at the end of a packet
-	if string(session.ReadBuffer[max(0, length-7):length]) != `\final\` {
+	if length < 7 || string(session.ReadBuffer[length-7:length]) != `\final\` {
 		return
 	}
 
-	builder := strings.Builder{}
-	builder.Grow(length)
-
-	// Copy one rune at a time to enforce ASCII (rather than UTF-8)
-	for i := 0; i < length; i++ {
-		if session.ReadBuffer[i] == 0 {
-			logging.Error(session.ModuleName, "Null byte in packet")
-			logging.Error(session.ModuleName, "Raw data:", string(data))
-			session.replyError(ErrParse)
-			session.ReadBuffer = []byte{}
-			return
-		}
-
-		builder.WriteRune(rune(session.ReadBuffer[i]))
+	if bytes.IndexByte(session.ReadBuffer, 0) != -1 {
+		logging.Error(session.ModuleName, "Null byte in packet")
+		logging.Error(session.ModuleName, "Raw data:", string(data))
+		session.replyError(ErrParse)
+		session.ReadBuffer = session.ReadBuffer[:0]
+		return
 	}
 
-	message := builder.String()
-	session.ReadBuffer = []byte{}
+	message := common.BytesToLatin1String(session.ReadBuffer)
+	session.ReadBuffer = session.ReadBuffer[:0]
 
 	commands, err := common.ParseGameSpyMessage(message)
 	if err != nil {
@@ -271,21 +264,20 @@ func HandlePacket(index uint64, data []byte) {
 	}
 
 	if session.WriteBuffer != "" {
-		data := []byte{}
-		logged := false
-		for c := 0; c < len(session.WriteBuffer); c++ {
-			if session.WriteBuffer[c] == 0x00 {
-				if !logged {
-					logging.Warn(session.ModuleName, "Non-char or null byte in response packet:", session.WriteBuffer)
-					logged = true
+		var out []byte
+		if strings.IndexByte(session.WriteBuffer, 0x00) == -1 {
+			out = []byte(session.WriteBuffer)
+		} else {
+			logging.Warn(session.ModuleName, "Non-char or null byte in response packet:", session.WriteBuffer)
+			out = make([]byte, 0, len(session.WriteBuffer))
+			for i := 0; i < len(session.WriteBuffer); i++ {
+				if session.WriteBuffer[i] != 0x00 {
+					out = append(out, session.WriteBuffer[i])
 				}
-				continue
 			}
-
-			data = append(data, session.WriteBuffer[c])
 		}
 
-		if err := common.SendPacket(ServerName, session.ConnIndex, data); err != nil {
+		if err := common.SendPacket(ServerName, session.ConnIndex, out); err != nil {
 			logging.Error(session.ModuleName, "Failed to send response packet:", err)
 		} else {
 			session.WriteBuffer = ""

@@ -24,10 +24,7 @@ func HandlePacket(index uint64, data []byte) {
 	moduleName := "GPSP"
 
 	// TODO: Handle split packets
-	message := ""
-	for _, b := range data {
-		message += string(b)
-	}
+	message := common.BytesToLatin1String(data)
 
 	commands, err := common.ParseGameSpyMessage(message)
 	if err != nil {

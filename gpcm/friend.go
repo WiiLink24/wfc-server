@@ -73,6 +73,35 @@ func (g *GameSpySession) isBm1AuthMessageNeeded() bool {
 	return g.UnitCode == UnitCodeDS || g.UnitCode == UnitCodeDSAndWii || g.GameName == "jissenpachwii" || g.GameName == "drmariowii" || g.GameName == "pokebattlewii"
 }
 
+type friendPacketTarget struct {
+	connIndex uint64
+	data      []byte
+}
+
+func formatBMMessage(msgType string, from uint32, msg string) []byte {
+	return []byte(common.CreateGameSpyMessage(common.GameSpyCommand{
+		Command:      "bm",
+		CommandValue: msgType,
+		OtherValues: map[string]string{
+			"f":   strconv.FormatUint(uint64(from), 10),
+			"msg": msg,
+		},
+	}))
+}
+
+func sendOrClose(connIndex uint64, data []byte) {
+	if err := common.SendPacket(ServerName, connIndex, data); err != nil {
+		logging.Error("GPCM", "Failed to send packet:", err)
+		_ = common.CloseConnection(ServerName, connIndex)
+	}
+}
+
+func flushPacketTargets(targets []friendPacketTarget) {
+	for _, t := range targets {
+		sendOrClose(t.connIndex, t.data)
+	}
+}
+
 func (g *GameSpySession) addFriend(command common.GameSpyCommand) {
 	strNewProfileId := command.OtherValues["newprofileid"]
 	newProfileId, err := strconv.ParseUint(strNewProfileId, 10, 32)
@@ -90,11 +119,12 @@ func (g *GameSpySession) addFriend(command common.GameSpyCommand) {
 	fc := common.CalcFriendCodeString(uint32(newProfileId), g.User.GsbrCode[:4])
 	logging.Info(g.ModuleName, "Add friend:", aurora.Cyan(strNewProfileId), aurora.Cyan(fc))
 
-	mutex.Lock()
-	defer mutex.Unlock()
+	var targets []friendPacketTarget
 
+	mutex.Lock()
 	authorized := g.isFriendAuthorized(uint32(newProfileId))
 	if !g.User.OpenHost && authorized {
+		mutex.Unlock()
 		logging.Info(g.ModuleName, "Attempt to add a friend who is already authorized")
 		// This seems to always happen, do we need to return an error?
 		// DWC vocally ignores the error anyway, so let's not bother
@@ -110,17 +140,20 @@ func (g *GameSpySession) addFriend(command common.GameSpyCommand) {
 	// Check if destination has added the sender
 	newSession, ok := sessions[uint32(newProfileId)]
 	if !ok || newSession == nil || !newSession.LoggedIn {
+		mutex.Unlock()
 		logging.Info(g.ModuleName, "Destination is not online")
 		return
 	}
 
 	if newSession.GameName != g.GameName {
+		mutex.Unlock()
 		logging.Error(g.ModuleName, "Destination is not playing the same game")
 		// g.replyError(ErrAddFriendBadNew)
 		return
 	}
 
 	if !newSession.User.OpenHost && !newSession.isFriendAdded(g.User.ProfileId) {
+		mutex.Unlock()
 		// Not an error, just ignore for now
 		logging.Info(g.ModuleName, "Destination has not added sender")
 		return
@@ -142,16 +175,25 @@ func (g *GameSpySession) addFriend(command common.GameSpyCommand) {
 
 	if newSession.isFriendAdded(g.User.ProfileId) && !g.User.OpenHost {
 		// If we're open host then this would've been sent already
-		sendMessageToSession("4", g.User.ProfileId, newSession, "")
+		targets = append(targets, friendPacketTarget{
+			connIndex: newSession.ConnIndex,
+			data:      formatBMMessage("4", g.User.ProfileId, ""),
+		})
 
 		if newSession.isBm1AuthMessageNeeded() {
-			sendMessageToSession("1", g.User.ProfileId, newSession, bm1AuthMessage)
+			targets = append(targets, friendPacketTarget{
+				connIndex: newSession.ConnIndex,
+				data:      formatBMMessage("1", g.User.ProfileId, bm1AuthMessage),
+			})
 		}
 
-		g.sendFriendStatus(newSession.User.ProfileId)
+		targets = g.appendFriendStatusTarget(newSession.User.ProfileId, nil, targets)
 	}
 
-	newSession.sendFriendStatus(g.User.ProfileId)
+	targets = newSession.appendFriendStatusTarget(g.User.ProfileId, nil, targets)
+	mutex.Unlock()
+
+	flushPacketTargets(targets)
 }
 
 func (g *GameSpySession) removeFriend(command common.GameSpyCommand) {
@@ -167,9 +209,9 @@ func (g *GameSpySession) removeFriend(command common.GameSpyCommand) {
 	fc := common.CalcFriendCodeString(delProfileID32, g.User.GsbrCode[:4])
 	logging.Info(g.ModuleName, "Remove friend:", aurora.Cyan(strDelProfileID), aurora.Cyan(fc))
 
-	mutex.Lock()
-	defer mutex.Unlock()
+	var targets []friendPacketTarget
 
+	mutex.Lock()
 	if g.isFriendAdded(delProfileID32) {
 		delProfileIDIndex := g.getFriendIndex(delProfileID32)
 		removeFromUint32Array(&g.FriendList, delProfileIDIndex)
@@ -182,9 +224,15 @@ func (g *GameSpySession) removeFriend(command common.GameSpyCommand) {
 		}
 
 		if session, ok := sessions[delProfileID32]; ok && session.LoggedIn && session.isFriendAuthorized(g.User.ProfileId) {
-			sendMessageToSession("100", g.User.ProfileId, session, logOutMessage)
+			targets = append(targets, friendPacketTarget{
+				connIndex: session.ConnIndex,
+				data:      formatBMMessage("100", g.User.ProfileId, logOutMessage),
+			})
 		}
 	}
+	mutex.Unlock()
+
+	flushPacketTargets(targets)
 }
 
 func (g *GameSpySession) authAddFriend(command common.GameSpyCommand) {
@@ -196,16 +244,20 @@ func (g *GameSpySession) authAddFriend(command common.GameSpyCommand) {
 		return
 	}
 
-	mutex.Lock()
-	defer mutex.Unlock()
+	var targets []friendPacketTarget
 
+	mutex.Lock()
 	if !g.isFriendAuthorized(uint32(fromProfileId)) {
+		mutex.Unlock()
 		logging.Error(g.ModuleName, "Sender", aurora.Cyan(fromProfileId), "is not an authorized friend")
 		g.replyError(ErrAuthAddBadFrom)
 		return
 	}
 
-	g.exchangeFriendStatus(uint32(fromProfileId))
+	targets = g.collectExchangeFriendStatus(uint32(fromProfileId), targets)
+	mutex.Unlock()
+
+	flushPacketTargets(targets)
 }
 
 func (g *GameSpySession) setStatus(command common.GameSpyCommand) {
@@ -228,9 +280,9 @@ func (g *GameSpySession) setStatus(command common.GameSpyCommand) {
 
 	statusMsg := "|s|" + status + "|ss|" + statstring + "|ls|" + locstring + "|ip|0|p|0|qm|0"
 
-	mutex.Lock()
-	defer mutex.Unlock()
+	var targets []friendPacketTarget
 
+	mutex.Lock()
 	if status == "3" && g.User.Restricted {
 		logging.Warn(g.ModuleName, "Restricted user searching for public rooms")
 		kickPlayer(g.User.ProfileId, "restricted_join")
@@ -240,29 +292,21 @@ func (g *GameSpySession) setStatus(command common.GameSpyCommand) {
 	g.Status = statusMsg
 
 	if !g.StatusSet && g.User.OpenHost {
-		g.openHostEnabled(false, false)
+		targets = g.collectOpenHostEnabled(false, targets)
 	}
 
 	g.StatusSet = true
 
-	for _, storedPid := range g.AuthFriendList {
-		g.sendFriendStatus(storedPid)
+	// Pre-format the broadcast packet once for all online friends.
+	if len(g.AuthFriendList) > 0 {
+		preformatted := formatBMMessage("100", g.User.ProfileId, statusMsg)
+		for _, storedPid := range g.AuthFriendList {
+			targets = g.appendFriendStatusTarget(storedPid, preformatted, targets)
+		}
 	}
-}
+	mutex.Unlock()
 
-func sendMessageToSession(msgType string, from uint32, session *GameSpySession, msg string) {
-	message := common.CreateGameSpyMessage(common.GameSpyCommand{
-		Command:      "bm",
-		CommandValue: msgType,
-		OtherValues: map[string]string{
-			"f":   strconv.FormatUint(uint64(from), 10),
-			"msg": msg,
-		},
-	})
-	if err := common.SendPacket(ServerName, session.ConnIndex, []byte(message)); err != nil {
-		logging.Error("GPCM", "Failed to send packet:", err)
-		_ = common.CloseConnection(ServerName, session.ConnIndex)
-	}
+	flushPacketTargets(targets)
 }
 
 func sendMessageToSessionBuffer(msgType string, from uint32, session *GameSpySession, msg string) {
@@ -276,57 +320,58 @@ func sendMessageToSessionBuffer(msgType string, from uint32, session *GameSpySes
 	})
 }
 
-func sendMessageToProfileId(msgType string, from uint32, to uint32, msg string) bool {
-	if session, ok := sessions[to]; ok && session.LoggedIn {
-		sendMessageToSession(msgType, from, session, msg)
-		return true
-	}
-
-	logging.Info("GPCM", "Destination", aurora.Cyan(to), "from", aurora.Cyan(from), "is not online")
-	return false
-}
-
-func (g *GameSpySession) sendFriendStatus(profileId uint32) {
-	common.MaybeUnused(sendMessageToProfileId)
-
+// appendFriendStatusTarget collects the status packet for profileId while mutex is held.
+func (g *GameSpySession) appendFriendStatusTarget(profileId uint32, preformatted []byte, targets []friendPacketTarget) []friendPacketTarget {
 	if !g.isFriendAuthorized(profileId) {
-		return
+		return targets
 	}
 
 	if session, ok := sessions[profileId]; ok && session.LoggedIn && session.isFriendAdded(g.User.ProfileId) {
 		// Prevent players abusing a stack overflow exploit with the locstring in Mario Kart Wii
 		if session.NeedsExploit && strings.HasPrefix(session.GameCode, "RMC") && len(g.LocString) > 0x14 {
 			logging.Warn("GPCM", "Blocked message from", aurora.Cyan(g.User.ProfileId), "to", aurora.Cyan(session.User.ProfileId), "due to a stack overflow exploit")
-			return
+			return targets
 		}
 
 		session.recordStatusSent(g.User.ProfileId)
-		sendMessageToSession("100", g.User.ProfileId, session, g.Status)
+		data := preformatted
+		if data == nil {
+			data = formatBMMessage("100", g.User.ProfileId, g.Status)
+		}
+		targets = append(targets, friendPacketTarget{
+			connIndex: session.ConnIndex,
+			data:      data,
+		})
 	}
+	return targets
 }
 
-func (g *GameSpySession) exchangeFriendStatus(profileId uint32) {
+func (g *GameSpySession) collectExchangeFriendStatus(profileId uint32, targets []friendPacketTarget) []friendPacketTarget {
 	if session, ok := sessions[profileId]; ok && session.LoggedIn {
 		if session.isFriendAdded(g.User.ProfileId) && session.isFriendAuthorized(g.User.ProfileId) {
 			if session.NeedsExploit && strings.HasPrefix(session.GameCode, "RMC") && len(g.LocString) > 0x14 {
 				logging.Warn("GPCM", "Blocked message from", aurora.Cyan(g.User.ProfileId), "to", aurora.Cyan(session.User.ProfileId), "due to a stack overflow exploit")
-				return
+				return targets
 			}
 
 			session.recordStatusSent(g.User.ProfileId)
-			sendMessageToSession("100", g.User.ProfileId, session, g.Status)
+			targets = append(targets, friendPacketTarget{
+				connIndex: session.ConnIndex,
+				data:      formatBMMessage("100", g.User.ProfileId, g.Status),
+			})
 		}
 
 		if g.isFriendAdded(profileId) && g.isFriendAuthorized(profileId) {
 			if g.NeedsExploit && strings.HasPrefix(g.GameCode, "RMC") && len(session.LocString) > 0x14 {
 				logging.Warn("GPCM", "Blocked message from", aurora.Cyan(session.User.ProfileId), "to", aurora.Cyan(g.User.ProfileId), "due to a stack overflow exploit")
-				return
+				return targets
 			}
 
 			g.recordStatusSent(profileId)
 			sendMessageToSessionBuffer("100", profileId, g, session.Status)
 		}
 	}
+	return targets
 }
 
 func (g *GameSpySession) recordStatusSent(sender uint32) {
@@ -340,48 +385,73 @@ func (g *GameSpySession) recordStatusSent(sender uint32) {
 }
 
 func (g *GameSpySession) sendLogoutStatus() {
-	mutex.Lock()
-	defer mutex.Unlock()
+	var targets []friendPacketTarget
 
-	for _, storedPid := range g.AuthFriendList {
-		if session, ok := sessions[storedPid]; ok && session.LoggedIn && session.isFriendAuthorized(g.User.ProfileId) {
-			delProfileIDIndex := session.getAuthorizedFriendIndex(g.User.ProfileId)
-			removeFromUint32Array(&session.AuthFriendList, delProfileIDIndex)
-			sendMessageToSession("100", g.User.ProfileId, session, logOutMessage)
+	mutex.Lock()
+	if len(g.AuthFriendList) > 0 {
+		logoutPacket := formatBMMessage("100", g.User.ProfileId, logOutMessage)
+		for _, storedPid := range g.AuthFriendList {
+			if session, ok := sessions[storedPid]; ok && session.LoggedIn && session.isFriendAuthorized(g.User.ProfileId) {
+				delProfileIDIndex := session.getAuthorizedFriendIndex(g.User.ProfileId)
+				removeFromUint32Array(&session.AuthFriendList, delProfileIDIndex)
+				targets = append(targets, friendPacketTarget{
+					connIndex: session.ConnIndex,
+					data:      logoutPacket,
+				})
+			}
 		}
 	}
+	mutex.Unlock()
+
+	flushPacketTargets(targets)
 }
 
-func (g *GameSpySession) openHostEnabled(sendStatus bool, lock bool) {
-	if lock {
-		mutex.Lock()
-		defer mutex.Unlock()
-	}
+func (g *GameSpySession) collectOpenHostEnabled(sendStatus bool, targets []friendPacketTarget) []friendPacketTarget {
+	authPacket := formatBMMessage("4", g.User.ProfileId, "")
+	var bm1Packet []byte
 
 	for _, session := range sessions {
 		if session.LoggedIn && session.isFriendAdded(g.User.ProfileId) && !session.isFriendAuthorized(g.User.ProfileId) {
 			session.AuthFriendList = append(session.AuthFriendList, g.User.ProfileId)
 			g.AuthFriendList = append(g.AuthFriendList, session.User.ProfileId)
-			sendMessageToSession("4", g.User.ProfileId, session, "")
+			targets = append(targets, friendPacketTarget{
+				connIndex: session.ConnIndex,
+				data:      authPacket,
+			})
 
 			if session.isBm1AuthMessageNeeded() {
-				sendMessageToSession("1", g.User.ProfileId, session, bm1AuthMessage)
+				if bm1Packet == nil {
+					bm1Packet = formatBMMessage("1", g.User.ProfileId, bm1AuthMessage)
+				}
+				targets = append(targets, friendPacketTarget{
+					connIndex: session.ConnIndex,
+					data:      bm1Packet,
+				})
 			}
 
 			if sendStatus {
-				session.sendFriendStatus(g.User.ProfileId)
+				targets = session.appendFriendStatusTarget(g.User.ProfileId, nil, targets)
 			}
 		}
 	}
+	return targets
+}
+
+func (g *GameSpySession) openHostEnabled(sendStatus bool) {
+	mutex.Lock()
+	targets := g.collectOpenHostEnabled(sendStatus, nil)
+	mutex.Unlock()
+	flushPacketTargets(targets)
 }
 
 func (g *GameSpySession) openHostDisabled() {
-	mutex.Lock()
-	defer mutex.Unlock()
+	var targets []friendPacketTarget
 
+	mutex.Lock()
+	var logoutPacket []byte
 	for _, id := range g.AuthFriendList {
 		if g.isFriendAdded(id) {
-			return
+			break
 		}
 
 		delProfileIDIndex := g.getAuthorizedFriendIndex(id)
@@ -390,7 +460,16 @@ func (g *GameSpySession) openHostDisabled() {
 		if session, ok := sessions[id]; ok && session.LoggedIn && session.isFriendAuthorized(g.User.ProfileId) {
 			delProfileIDIndex := session.getAuthorizedFriendIndex(g.User.ProfileId)
 			removeFromUint32Array(&session.AuthFriendList, delProfileIDIndex)
-			sendMessageToSession("100", g.User.ProfileId, session, logOutMessage)
+			if logoutPacket == nil {
+				logoutPacket = formatBMMessage("100", g.User.ProfileId, logOutMessage)
+			}
+			targets = append(targets, friendPacketTarget{
+				connIndex: session.ConnIndex,
+				data:      logoutPacket,
+			})
 		}
 	}
+	mutex.Unlock()
+
+	flushPacketTargets(targets)
 }

@@ -14,12 +14,18 @@ func IsSpace(r rune) bool {
 }
 
 func IsNumber(r rune) bool {
-	return unicode.IsDigit(r) || r == '.'
+	if r >= '0' && r <= '9' {
+		return true
+	}
+	return r == '.' || (r >= 0x80 && unicode.IsDigit(r))
 }
 
 // isAlphaNumeric reports whether r is an alphabetic, digit, or underscore.
 func IsAlphaNumeric(r rune) bool {
-	return unicode.IsLetter(r) || unicode.IsDigit(r) || strings.ContainsRune(charValidString, r)
+	if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' {
+		return true
+	}
+	return r >= 0x80 && (unicode.IsLetter(r) || unicode.IsDigit(r))
 }
 
 func IsQoute(r rune) bool {
@@ -43,7 +49,7 @@ func (s *Scanner) Scan(valid func(r rune) bool) bool {
 // a word must start with a letter or '_' and can contain numbers after the first character.
 func (s *Scanner) ScanWord() bool {
 	r := s.Next()
-	if unicode.IsLetter(r) || strings.ContainsRune(charValidString, r) {
+	if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || r == '_' || (r >= 0x80 && unicode.IsLetter(r)) {
 		for {
 			r = s.Next()
 			if IsAlphaNumeric(r) {
@@ -61,10 +67,11 @@ func (s *Scanner) ScanWord() bool {
 func (s *Scanner) ScanNumber() bool {
 	state := s.SaveState()
 	r := s.Next()
-	isdigit := unicode.IsDigit(r)
+	isdigit := (r >= '0' && r <= '9') || (r >= 0x80 && unicode.IsDigit(r))
 	if !isdigit && (r == '-' || r == '.') {
 		//if the first char is '-' or '.' the next char must be a digit.
-		if !unicode.IsDigit(s.Next()) {
+		nr := s.Next()
+		if !((nr >= '0' && nr <= '9') || (nr >= 0x80 && unicode.IsDigit(nr))) {
 			s.LoadState(state)
 			return false
 		} else {

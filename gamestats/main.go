@@ -3,7 +3,6 @@ package gamestats
 import (
 	"encoding/gob"
 	"os"
-	"strings"
 	"wwfc/common"
 	"wwfc/database"
 	"wwfc/gpcm"
@@ -179,29 +178,28 @@ func HandlePacket(index uint64, data []byte) {
 	session.ReadBuffer = append(session.ReadBuffer, data...)
 
 	// Packets can be received in fragments, so make sure we're at the end of a packet
-	if string(session.ReadBuffer[max(0, length-7):length]) != `\final\` {
+	if length < 7 || string(session.ReadBuffer[length-7:length]) != `\final\` {
 		return
 	}
 
-	// Decrypt the data, can decrypt multiple packets
-	decrypted := strings.Builder{}
-	decrypted.Grow(length)
+	// Decrypt the data in place, can decrypt multiple packets
+	const gameSpyKey = "GameSpy3D"
 	p := 0
 	for i := 0; i < length; i++ {
-		if string(session.ReadBuffer[i:i+7]) == `\final\` {
-			decrypted.WriteString(`\final\`)
-
+		if i+7 <= length && string(session.ReadBuffer[i:i+7]) == `\final\` {
 			i += 6
 			p = 0
 			continue
 		}
-
-		decrypted.WriteRune(rune(session.ReadBuffer[i] ^ "GameSpy3D"[p]))
-		p = (p + 1) % 9
+		session.ReadBuffer[i] ^= gameSpyKey[p]
+		p++
+		if p == 9 {
+			p = 0
+		}
 	}
 
-	message := decrypted.String()
-	session.ReadBuffer = []byte{}
+	message := common.BytesToLatin1String(session.ReadBuffer)
+	session.ReadBuffer = session.ReadBuffer[:0]
 
 	commands, err := common.ParseGameStatsMessage(message)
 	if err != nil {
@@ -239,7 +237,7 @@ func HandlePacket(index uint64, data []byte) {
 		if err != nil {
 			logging.Error(session.ModuleName, "Failed to send packet:", err)
 		} else {
-			session.WriteBuffer = []byte{}
+			session.WriteBuffer = session.WriteBuffer[:0]
 		}
 	}
 }

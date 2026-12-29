@@ -50,16 +50,15 @@ func (t *EmptyToken) String() string {
 type NumberToken struct {
 	EmptyToken
 	Value int64
+	str   string
 }
 
 func NewNumberToken(value string) *NumberToken {
-	node := &NumberToken{EmptyToken{CatValue, nil}, 0}
 	val1, err := strconv.ParseInt(value, 10, 64)
 	if err != nil {
 		panic("number node failed to parse string to number (" + value + ")")
 	}
-	node.Value = val1
-	return node
+	return &NumberToken{EmptyToken{CatValue, nil}, val1, strconv.FormatInt(val1, 10)}
 }
 
 func (t *NumberToken) String() string {
@@ -104,18 +103,20 @@ func (t *FuncToken) String() string {
 type OperatorToken struct {
 	EmptyToken
 	Operator string
+	lowerOp  string
 	lvl      int
 }
 
 func NewOperatorToken(operator string) *OperatorToken {
-	op := &OperatorToken{EmptyToken{CatFunction, nil}, "", -1}
+	op := &OperatorToken{EmptyToken{CatFunction, nil}, "", "", -1}
 	op.SetOperator(operator)
 	return op
 }
 
 func (t *OperatorToken) SetOperator(operator string) {
 	t.Operator = operator
-	t.lvl = operators.Level(operator)
+	t.lowerOp = strings.ToLower(operator)
+	t.lvl = operators.Level(t.lowerOp)
 	if t.lvl < 0 {
 		panic(fmt.Sprintf("invalid operator %q", operator))
 	}
@@ -142,15 +143,27 @@ func (t *OperatorToken) String() string {
 type OperatorPrecedence [][]string
 
 func (op OperatorPrecedence) Level(operator string) int {
-	for level, operators := range op {
-		for _, op := range operators {
-			if op == strings.ToLower(operator) {
-				return 5 - level
-			}
+	for i := 0; i < len(operator); i++ {
+		if operator[i] >= 'A' && operator[i] <= 'Z' {
+			operator = strings.ToLower(operator)
+			break
 		}
+	}
+	if lvl, ok := operatorLevelMap[operator]; ok {
+		return lvl
 	}
 	return -1
 }
+
+var operatorLevelMap = func() map[string]int {
+	m := make(map[string]int)
+	for level, ops := range operators {
+		for _, o := range ops {
+			m[o] = 5 - level
+		}
+	}
+	return m
+}()
 
 func (op OperatorPrecedence) All() []string {
 	out := make([]string, 0)

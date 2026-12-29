@@ -68,9 +68,15 @@ func (s *Scanner) MoveStart(pos int) {
 // Next returns the next rune in the input.
 func (s *Scanner) Next() rune {
 	s.safebackup = true
-	if s.IsEOF() {
+	if int(s.pos) >= len(s.input) {
 		s.width = 0
 		return eof
+	}
+	if b := s.input[s.pos]; b < utf8.RuneSelf {
+		s.width = 1
+		s.pos++
+		s.curr = rune(b)
+		return rune(b)
 	}
 	r, w := utf8.DecodeRuneInString(s.input[s.pos:])
 	s.width = Pos(w)
@@ -143,6 +149,33 @@ func (s *Scanner) Prefix(pre string) bool {
 		return true
 	}
 	return false
+}
+
+// PrefixFold matches an ASCII prefix case-insensitively without allocating.
+func (s *Scanner) PrefixFold(pre string) bool {
+	rem := s.input[s.pos:]
+	if len(rem) < len(pre) {
+		return false
+	}
+	for i := 0; i < len(pre); i++ {
+		c1 := rem[i]
+		c2 := pre[i]
+		if c1 == c2 {
+			continue
+		}
+		// Fold ASCII uppercase/lowercase
+		if c1 >= 'A' && c1 <= 'Z' {
+			c1 += 'a' - 'A'
+		}
+		if c2 >= 'A' && c2 <= 'Z' {
+			c2 += 'a' - 'A'
+		}
+		if c1 != c2 {
+			return false
+		}
+	}
+	s.pos += Pos(len(pre))
+	return true
 }
 
 func (s *Scanner) SkipSpaces() {

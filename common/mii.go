@@ -16,24 +16,27 @@ func RawMiiFromBytes(data []byte) RawMii {
 	return RawMii{Data: miiData}
 }
 
+var miiCRCTable = func() [256]uint16 {
+	var table [256]uint16
+	for i := 0; i < 256; i++ {
+		crc := uint16(i) << 8
+		for j := 0; j < 8; j++ {
+			if crc&0x8000 != 0 {
+				crc = (crc << 1) ^ 0x1021
+			} else {
+				crc <<= 1
+			}
+		}
+		table[i] = crc
+	}
+	return table
+}()
+
 func (data RawMii) CalculateMiiCRC() uint16 {
 	crc := uint16(0)
 
 	for _, val := range data.Data {
-		for j := 0; j < 8; j++ {
-			if crc&0x8000 != 0 {
-				crc <<= 1
-				crc ^= 0x1021
-			} else {
-				crc <<= 1
-			}
-
-			if val&0x80 != 0 {
-				crc ^= 0x1
-			}
-
-			val <<= 1
-		}
+		crc = (crc << 8) ^ miiCRCTable[byte(crc>>8)] ^ uint16(val)
 	}
 
 	return crc

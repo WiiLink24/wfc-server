@@ -32,8 +32,16 @@ const (
 
 var (
 	masterConn net.PacketConn
+	qr2DB      database.Connection
 	inShutdown atomic.Bool
+	stopSweep  chan struct{}
 	waitGroup  = sync.WaitGroup{}
+	udpBufPool = sync.Pool{
+		New: func() any {
+			var b [1024]byte
+			return &b
+		},
+	}
 )
 
 func StartServer(reload bool) {
@@ -48,8 +56,8 @@ func StartServer(reload bool) {
 
 	// Connect to database for event logging
 	if config.EventReporting.LogToDatabase {
-		db := database.Start(config)
-		db.RegisterEvents(config, []string{
+		qr2DB = database.Start(config)
+		qr2DB.RegisterEvents(config, []string{
 			"group_created",
 			"group_deleted",
 			"group_joined",
@@ -62,6 +70,10 @@ func StartServer(reload bool) {
 
 	masterConn = conn
 	inShutdown.Store(false)
+	stopSweep = make(chan struct{})
+
+	waitGroup.Add(1)
+	go sweepUnreachableLoop(stopSweep)
 
 	if reload {
 		err := loadSessions()
@@ -97,28 +109,47 @@ func StartServer(reload bool) {
 		}()
 		logging.Notice("QR2", "Listening on", aurora.BrightCyan(address))
 
+		var buf [1024]byte
 		for {
 			if inShutdown.Load() {
 				return
 			}
 
-			buf := make([]byte, 1024)
-			n, addr, err := conn.ReadFrom(buf)
+			n, addr, err := conn.ReadFrom(buf[:])
 			if err != nil || n < 5 {
 				continue
 			}
 
-			waitGroup.Add(1)
+			udpAddr := *addr.(*net.UDPAddr)
+			packetType := buf[0]
 
-			go handleConnection(conn, *addr.(*net.UDPAddr), buf, n)
+			// Fast-path O(1) in-memory packets inline: zero goroutine spawn, zero buffer alloc.
+			switch packetType {
+			case KeepAliveRequest, AvailableRequest, ClientMessageAckRequest, ClientExploitReply, ChallengeRequest,
+				QueryRequest, EchoRequest, AddErrorRequest, EchoResponseRequest, ClientMessageRequest, ClientRegisteredReply:
+				waitGroup.Add(1)
+				handleConnection(conn, udpAddr, buf[:n], n)
+			default:
+				p := udpBufPool.Get().(*[1024]byte)
+				copy(p[:n], buf[:n])
+				waitGroup.Add(1)
+				go func(p *[1024]byte, n int, udpAddr net.UDPAddr) {
+					defer udpBufPool.Put(p)
+					handleConnection(conn, udpAddr, p[:n], n)
+				}(p, n, udpAddr)
+			}
 		}
 	}()
 }
 
 func Shutdown() {
 	inShutdown.Store(true)
+	if stopSweep != nil {
+		close(stopSweep)
+	}
 	common.ShouldNotError(masterConn.Close())
 	waitGroup.Wait()
+	qr2DB.Close()
 
 	mutex.Lock()
 	defer mutex.Unlock()
@@ -149,17 +180,24 @@ func handleConnection(conn net.PacketConn, addr net.UDPAddr, buffer []byte, n in
 	defer waitGroup.Done()
 
 	packetType := buffer[0]
-	moduleName := "QR2:" + addr.String()
+	var moduleName string
+	getModule := func() string {
+		if moduleName == "" {
+			moduleName = "QR2:" + addr.String()
+		}
+		return moduleName
+	}
 
 	var session *Session
 	if packetType != HeartbeatRequest && packetType != AvailableRequest {
+		lookup := makeLookupAddrUDP(&addr)
 		mutex.Lock()
 
 		var ok bool
-		session, ok = sessions[makeLookupAddr(addr.String())]
+		session, ok = sessions[lookup]
 		if !ok {
 			mutex.Unlock()
-			logging.Error(moduleName, "Cannot find session for this IP address")
+			logging.Error(getModule(), "Cannot find session for this IP address")
 			return
 		}
 
@@ -170,41 +208,45 @@ func handleConnection(conn net.PacketConn, addr net.UDPAddr, buffer []byte, n in
 
 	switch packetType {
 	case QueryRequest:
-		logging.Info(moduleName, "Command:", aurora.Yellow("QUERY"))
+		logging.Info(getModule(), "Command:", aurora.Yellow("QUERY"))
 
 	case ChallengeRequest:
-		logging.Info(moduleName, "Command:", aurora.Yellow("CHALLENGE"))
+		logging.Info(getModule(), "Command:", aurora.Yellow("CHALLENGE"))
 
 		mutex.Lock()
 		if session.Challenge != "" {
 			// TODO: Verify the challenge
 			session.Authenticated = true
+			session.ensurePub().auth.Store(true)
+			sid := session.SessionID
 			mutex.Unlock()
 
-			_, _ = conn.WriteTo(createResponseHeader(ClientRegisteredReply, session.SessionID), &addr)
+			var resp [7]byte
+			writeResponseHeader(&resp, ClientRegisteredReply, sid)
+			_, _ = conn.WriteTo(resp[:], &addr)
 		} else {
 			mutex.Unlock()
 		}
 
 	case EchoRequest:
-		logging.Info(moduleName, "Command:", aurora.Yellow("ECHO"))
+		logging.Info(getModule(), "Command:", aurora.Yellow("ECHO"))
 
 	case HeartbeatRequest:
-		// logging.Info(moduleName, "Command:", aurora.Yellow("HEARTBEAT"))
-		heartbeat(moduleName, conn, addr, buffer)
+		// logging.Info(getModule(), "Command:", aurora.Yellow("HEARTBEAT"))
+		heartbeat(getModule(), conn, addr, buffer)
 
 	case AddErrorRequest:
-		logging.Info(moduleName, "Command:", aurora.Yellow("ADDERROR"))
+		logging.Info(getModule(), "Command:", aurora.Yellow("ADDERROR"))
 
 	case EchoResponseRequest:
-		logging.Info(moduleName, "Command:", aurora.Yellow("ECHO_RESPONSE"))
+		logging.Info(getModule(), "Command:", aurora.Yellow("ECHO_RESPONSE"))
 
 	case ClientMessageRequest:
-		logging.Info(moduleName, "Command:", aurora.Yellow("CLIENT_MESSAGE"))
+		logging.Info(getModule(), "Command:", aurora.Yellow("CLIENT_MESSAGE"))
 		return
 
 	case ClientMessageAckRequest:
-		// logging.Info(moduleName, "Command:", aurora.Yellow("CLIENT_MESSAGE_ACK"))
+		// logging.Info(getModule(), "Command:", aurora.Yellow("CLIENT_MESSAGE_ACK"))
 
 		// In case ClientExploitReply is lost, this can be checked as well
 		// This would be sent either after the payload is downloaded, or the client is already patched
@@ -217,10 +259,16 @@ func handleConnection(conn net.PacketConn, addr net.UDPAddr, buffer []byte, n in
 		return
 
 	case KeepAliveRequest:
-		// logging.Info(moduleName, "Command:", aurora.Yellow("KEEPALIVE"))
-		_, _ = conn.WriteTo(createResponseHeader(KeepAliveRequest, 0), &addr)
+		// logging.Info(getModule(), "Command:", aurora.Yellow("KEEPALIVE"))
+		var resp [7]byte
+		writeResponseHeader(&resp, KeepAliveRequest, 0)
+		_, _ = conn.WriteTo(resp[:], &addr)
 
-		session.LastKeepAlive = time.Now().UTC().Unix()
+		now := time.Now().UTC().Unix()
+		session.LastKeepAlive = now
+		if p := session.pub; p != nil {
+			p.keepAlive.Store(now)
+		}
 		return
 
 	case AvailableRequest:
@@ -238,14 +286,16 @@ func handleConnection(conn net.PacketConn, addr net.UDPAddr, buffer []byte, n in
 		}
 
 		logging.Info("QR2", "Command:", aurora.Yellow("AVAILABLE"))
-		_, _ = conn.WriteTo(createResponseHeader(AvailableRequest, 0), &addr)
+		var resp [7]byte
+		writeResponseHeader(&resp, AvailableRequest, 0)
+		_, _ = conn.WriteTo(resp[:], &addr)
 		return
 
 	case ClientRegisteredReply:
-		logging.Info(moduleName, "Command:", aurora.Yellow("CLIENT_REGISTERED"))
+		logging.Info(getModule(), "Command:", aurora.Yellow("CLIENT_REGISTERED"))
 
 	case ClientExploitReply:
-		logging.Info(moduleName, "Command:", aurora.Yellow("CLIENT_EXPLOIT_ACK"))
+		logging.Info(getModule(), "Command:", aurora.Yellow("CLIENT_EXPLOIT_ACK"))
 
 		session.ExploitReceived = true
 		if login := session.login; login != nil {
@@ -253,11 +303,14 @@ func handleConnection(conn net.PacketConn, addr net.UDPAddr, buffer []byte, n in
 		}
 
 	default:
-		logging.Error(moduleName, "Unknown command:", aurora.Yellow(buffer[0]))
+		logging.Error(getModule(), "Unknown command:", aurora.Yellow(buffer[0]))
 		return
 	}
 }
 
-func createResponseHeader(command byte, sessionId uint32) []byte {
-	return binary.BigEndian.AppendUint32([]byte{0xfe, 0xfd, command}, sessionId)
+func writeResponseHeader(dst *[7]byte, command byte, sessionId uint32) {
+	dst[0] = 0xfe
+	dst[1] = 0xfd
+	dst[2] = command
+	binary.BigEndian.PutUint32(dst[3:7], sessionId)
 }

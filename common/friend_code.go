@@ -3,7 +3,6 @@ package common
 import (
 	"crypto/md5"
 	"encoding/binary"
-	"fmt"
 	"strings"
 )
 
@@ -73,8 +72,8 @@ func CalcFriendCode(pid uint32, gameId string) uint64 {
 		return 0
 	}
 
-	buffer := make([]byte, 8)
-	binary.LittleEndian.PutUint32(buffer, pid)
+	var buffer [8]byte
+	binary.LittleEndian.PutUint32(buffer[:4], pid)
 	buffer[4] = gameId[3]
 	buffer[5] = gameId[2]
 	buffer[6] = gameId[1]
@@ -83,10 +82,10 @@ func CalcFriendCode(pid uint32, gameId string) uint64 {
 	crc, _ := getCRCType(gameId)
 
 	if crc == fcCRC8 {
-		return uint64(pid) | (uint64(crc8(buffer)&0x7f) << 32)
+		return uint64(pid) | (uint64(crc8(buffer[:])&0x7f) << 32)
 	}
 
-	digest := md5.Sum(buffer)
+	digest := md5.Sum(buffer[:])
 	return uint64(pid) | (uint64(digest[0]&0xfe) << 31)
 }
 
@@ -97,12 +96,30 @@ func CalcFriendCodeString(pid uint32, gameId string) string {
 }
 
 func GetRawFriendCodeString(fc uint64, reverse bool) string {
-	s := fmt.Sprintf("%012d", max(min(fc, 999999999999), 0))
-
-	if reverse {
-		// Reverse the digit order
-		s = s[11:12] + s[10:11] + s[9:10] + s[8:9] + s[7:8] + s[6:7] + s[5:6] + s[4:5] + s[3:4] + s[2:3] + s[1:2] + s[0:1]
+	if fc > 999999999999 {
+		fc = 999999999999
 	}
 
-	return s[len(s)-12:len(s)-8] + "-" + s[len(s)-8:len(s)-4] + "-" + s[len(s)-4:]
+	var digits [12]byte
+	for i := 11; i >= 0; i-- {
+		digits[i] = byte('0' + fc%10)
+		fc /= 10
+	}
+
+	var out [14]byte
+	if reverse {
+		out[0], out[1], out[2], out[3] = digits[11], digits[10], digits[9], digits[8]
+		out[4] = '-'
+		out[5], out[6], out[7], out[8] = digits[7], digits[6], digits[5], digits[4]
+		out[9] = '-'
+		out[10], out[11], out[12], out[13] = digits[3], digits[2], digits[1], digits[0]
+	} else {
+		copy(out[0:4], digits[0:4])
+		out[4] = '-'
+		copy(out[5:9], digits[4:8])
+		out[9] = '-'
+		copy(out[10:14], digits[8:12])
+	}
+
+	return string(out[:])
 }

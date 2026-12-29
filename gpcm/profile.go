@@ -85,7 +85,7 @@ func (g *GameSpySession) updateProfile(command common.GameSpyCommand) {
 	if openHost, ok := command.OtherValues["wl:oh"]; ok {
 		enabled := openHost != "0"
 		if !g.User.OpenHost && enabled {
-			g.openHostEnabled(true, true)
+			g.openHostEnabled(true)
 		} else if g.User.OpenHost && !enabled {
 			g.openHostDisabled()
 		}

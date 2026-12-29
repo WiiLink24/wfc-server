@@ -3,8 +3,8 @@ package nas
 import (
 	"context"
 	"net/http"
-	"regexp"
 	"strconv"
+	"strings"
 	"time"
 	"wwfc/api"
 	"wwfc/common"
@@ -30,12 +30,42 @@ var (
 	raceMux      = http.NewServeMux()
 )
 
-var hostMuxes = map[*regexp.Regexp]*http.ServeMux{
-	regexp.MustCompile(`^(nas|naswii)\.`):                         authMux,
-	regexp.MustCompile(`^dls1\.`):                                 dlsMux,
-	regexp.MustCompile(`(\.|^)gamestats2?\.(gs\.|gamespy\.com$)`): gamestatsMux,
-	regexp.MustCompile(`(\.|^)sake\.(gs\.|gamespy\.com$)`):        sakeMux,
-	regexp.MustCompile(`(\.|^)race\.(gs\.|gamespy\.com$)`):        raceMux,
+func matchGSDomain(host, prefix string) bool {
+	if !strings.HasPrefix(host, prefix) {
+		i := strings.Index(host, "."+prefix)
+		if i < 0 {
+			return false
+		}
+		host = host[i+1:]
+	}
+	// Must be followed by ".gs." or end with ".gamespy.com" (ignoring optional ":port").
+	rest := host[len(prefix):]
+	if strings.HasPrefix(rest, ".gs.") {
+		return true
+	}
+	if colon := strings.IndexByte(rest, ':'); colon >= 0 {
+		rest = rest[:colon]
+	}
+	return rest == ".gamespy.com"
+}
+
+func routeHostMux(host string) *http.ServeMux {
+	if strings.HasPrefix(host, "nas.") || strings.HasPrefix(host, "naswii.") {
+		return authMux
+	}
+	if strings.HasPrefix(host, "dls1.") {
+		return dlsMux
+	}
+	if matchGSDomain(host, "gamestats") || matchGSDomain(host, "gamestats2") {
+		return gamestatsMux
+	}
+	if matchGSDomain(host, "sake") {
+		return sakeMux
+	}
+	if matchGSDomain(host, "race") {
+		return raceMux
+	}
+	return http.DefaultServeMux
 }
 
 func StartServer(reload bool) {
@@ -44,10 +74,6 @@ func StartServer(reload bool) {
 	serverName = config.ServerName
 	address := *config.NASAddress + ":" + config.NASPort
 	payloadServerAddress = config.PayloadServerAddress
-
-	if config.EnableHTTPS {
-		go setupTLS(config)
-	}
 
 	err := CacheProfanityFile()
 	if err != nil {
@@ -123,15 +149,7 @@ func Shutdown() {
 }
 
 func handleRequest(w http.ResponseWriter, r *http.Request) {
-	// Check for host-specific muxes
-	for regex, mux := range hostMuxes {
-		if regex.MatchString(r.Host) {
-			mux.ServeHTTP(w, r)
-			return
-		}
-	}
-
-	http.DefaultServeMux.ServeHTTP(w, r)
+	routeHostMux(r.Host).ServeHTTP(w, r)
 }
 
 func getModuleName(r *http.Request) string {

@@ -15,11 +15,42 @@ import (
 	"net/url"
 	"os"
 	"strconv"
+	"sync"
 	"time"
 	"wwfc/logging"
 
 	"github.com/logrusorgru/aurora/v3"
 )
+
+var (
+	payloadHTTPClient = &http.Client{
+		Timeout: 10 * time.Second,
+	}
+	stage1Cache    sync.Map
+	binaryCache    sync.Map
+	payloadKeyOnce sync.Once
+	payloadRSAKey  *rsa.PrivateKey
+)
+
+func getPayloadRSAKey() *rsa.PrivateKey {
+	payloadKeyOnce.Do(func() {
+		rsaData, err := os.ReadFile("payload/private-key.pem")
+		if err != nil {
+			panic(err)
+		}
+		rsaBlock, _ := pem.Decode(rsaData)
+		parsedKey, err := x509.ParsePKCS8PrivateKey(rsaBlock.Bytes)
+		if err != nil {
+			panic(err)
+		}
+		var ok bool
+		payloadRSAKey, ok = parsedKey.(*rsa.PrivateKey)
+		if !ok {
+			panic("Unexpected key type")
+		}
+	})
+	return payloadRSAKey
+}
 
 func downloadStage1(w http.ResponseWriter, r *http.Request) {
 	ver := r.URL.Path[len(r.URL.Path)-1] - '0'
@@ -28,21 +59,30 @@ func downloadStage1(w http.ResponseWriter, r *http.Request) {
 	if ver != 0 {
 		path = "payload/stage1v" + strconv.Itoa(int(ver)) + ".bin"
 	}
-	dat, err := os.ReadFile(path)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			replyHTTPError(w, http.StatusNotFound, "404 Not Found")
+
+	var payload []byte
+	if cached, ok := stage1Cache.Load(path); ok {
+		payload = cached.([]byte)
+	} else {
+		dat, err := os.ReadFile(path)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				replyHTTPError(w, http.StatusNotFound, "404 Not Found")
+				return
+			}
+			replyHTTPError(w, http.StatusInternalServerError, "500 Internal Server Error")
 			return
 		}
-		replyHTTPError(w, http.StatusInternalServerError, "500 Internal Server Error")
-		return
+		payload = make([]byte, 2+len(dat))
+		payload[0] = 0x01
+		payload[1] = 0x2C
+		copy(payload[2:], dat)
+		stage1Cache.Store(path, payload)
 	}
-
-	payload := append([]byte{0x01, 0x2C}, dat...)
 
 	w.Header().Set("Content-Type", "text/plain")
 	w.Header().Set("Content-Length", strconv.Itoa(len(payload)))
-	_, err = w.Write(payload)
+	_, err := w.Write(payload)
 	if err != nil {
 		logging.Error("NAS", "Error writing stage 1 payload:", err)
 	}
@@ -51,16 +91,12 @@ func downloadStage1(w http.ResponseWriter, r *http.Request) {
 func forwardPayloadRequest(w http.ResponseWriter, r *http.Request) {
 	moduleName := getModuleName(r)
 
-	client := &http.Client{
-		Timeout: 10 * time.Second,
-	}
-
 	r.URL.Scheme = "http"
 	r.URL.Host = payloadServerAddress
 	r.RequestURI = ""
 	r.Host = payloadServerAddress
 
-	resp, err := client.Do(r)
+	resp, err := payloadHTTPClient.Do(r)
 	if err != nil {
 		logging.Error(moduleName, "Error forwarding payload request:", err)
 		replyHTTPError(w, http.StatusBadGateway, "502 Bad Gateway")
@@ -78,16 +114,8 @@ func forwardPayloadRequest(w http.ResponseWriter, r *http.Request) {
 	}
 	w.WriteHeader(resp.StatusCode)
 
-	// Copy the response body
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		logging.Error(moduleName, "Error reading payload response body:", err)
-		replyHTTPError(w, http.StatusInternalServerError, "500 Internal Server Error")
-		return
-	}
-	_, err = w.Write(body)
-	if err != nil {
-		logging.Error(moduleName, "Error writing payload response body:", err)
+	if _, err := io.Copy(w, resp.Body); err != nil {
+		logging.Error(moduleName, "Error copying payload response body:", err)
 	}
 }
 
@@ -139,11 +167,19 @@ func handlePayloadRequest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	dat, err := os.ReadFile("payload/binary/payload." + game + ".bin")
-	if err != nil {
-		logging.Error(moduleName, "Failed to read payload file")
-		return
+	var raw []byte
+	if cached, ok := binaryCache.Load(game); ok {
+		raw = cached.([]byte)
+	} else {
+		var err error
+		raw, err = os.ReadFile("payload/binary/payload." + game + ".bin")
+		if err != nil {
+			logging.Error(moduleName, "Failed to read payload file")
+			return
+		}
+		binaryCache.Store(game, raw)
 	}
+	dat := append([]byte(nil), raw...)
 
 	salt, ok := query["s"]
 	if ok {
@@ -177,56 +213,27 @@ func handlePayloadRequest(w http.ResponseWriter, r *http.Request) {
 
 		// Generate the salt hash
 		saltHashData := "payload?g=" + query["g"][0] + "&s=" + query["s"][0]
-
-		hashCtx := sha256.New()
-		_, err = hashCtx.Write([]byte(saltHashData))
-		if err != nil {
-			panic(err)
-		}
-
-		saltHash := hashCtx.Sum(nil)
+		saltHash := sha256.Sum256([]byte(saltHashData))
 		if !bytes.Equal(saltHashTestData, saltHash[:4]) {
 			logging.Error(moduleName, "Salt hash mismatch")
 			return
 		}
 
-		dat = append(append(dat[:0x110], saltHash...), dat[0x130:]...)
+		copy(dat[0x110:0x130], saltHash[:])
 	}
 
 	// TODO: Cache the request for a zero salt
-
-	rsaData, err := os.ReadFile("payload/private-key.pem")
-	if err != nil {
-		panic(err)
-	}
-
-	rsaBlock, _ := pem.Decode(rsaData)
-	parsedKey, err := x509.ParsePKCS8PrivateKey(rsaBlock.Bytes)
-	if err != nil {
-		panic(err)
-	}
-
-	rsaKey, ok := parsedKey.(*rsa.PrivateKey)
-	if !ok {
-		panic("Unexpected key type")
-	}
+	rsaKey := getPayloadRSAKey()
 
 	// Hash our data then sign
-	hash := sha256.New()
-	_, err = hash.Write(dat[0x110:])
+	contentsHashSum := sha256.Sum256(dat[0x110:])
+
+	signature, err := rsa.SignPKCS1v15(rand.Reader, rsaKey, crypto.SHA256, contentsHashSum[:])
 	if err != nil {
 		panic(err)
 	}
 
-	contentsHashSum := hash.Sum(nil)
-
-	reader := rand.Reader
-	signature, err := rsa.SignPKCS1v15(reader, rsaKey, crypto.SHA256, contentsHashSum)
-	if err != nil {
-		panic(err)
-	}
-
-	dat = append(append(dat[:0x10], signature...), dat[0x110:]...)
+	copy(dat[0x10:0x110], signature)
 
 	w.Header().Set("Content-Length", strconv.Itoa(len(dat)))
 	_, err = w.Write(dat)

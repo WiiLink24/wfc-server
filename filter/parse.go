@@ -3,8 +3,6 @@ package filter
 
 import (
 	"fmt"
-	"strings"
-	"unicode"
 )
 
 type stateFn func(*parser) stateFn
@@ -91,9 +89,10 @@ func (p *parser) AcceptOperator() bool {
 	scan := p.scan
 	state := scan.SaveState()
 	for _, op := range operatorList {
-		if scan.Prefix(op) || scan.Prefix(strings.ToUpper(op)) {
-			p := scan.Peek()
-			if unicode.IsLetter(rune(op[0])) && (unicode.IsLetter(p) || unicode.IsNumber(p) || strings.ContainsRune(charValidString, p)) {
+		if scan.PrefixFold(op) {
+			next := scan.Peek()
+			c0 := op[0]
+			if ((c0 >= 'a' && c0 <= 'z') || (c0 >= 'A' && c0 <= 'Z')) && IsAlphaNumeric(next) {
 				// this is a prefix of a longer word
 				scan.LoadState(state)
 				continue

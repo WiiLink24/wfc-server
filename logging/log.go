@@ -6,6 +6,8 @@ import (
 	"io"
 	"log"
 	"os"
+	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/logrusorgru/aurora/v3"
@@ -13,11 +15,17 @@ import (
 
 var (
 	logDir   = "./logs"
-	logLevel = 0
+	logLevel atomic.Int32
 )
 
 func SetLevel(level int) {
-	logLevel = level
+	logLevel.Store(int32(level))
+}
+
+// IsLevelEnabled reports whether logs at level (1=Notice, 2=Error, 3=Warn, 4=Info)
+// will be emitted, allowing callers to skip expensive argument formatting.
+func IsLevelEnabled(level int) bool {
+	return logLevel.Load() >= int32(level)
 }
 
 func SetOutput(output string) error {
@@ -47,58 +55,43 @@ func SetOutput(output string) error {
 	return nil
 }
 
+func formatArgs(arguments []any) string {
+	var b strings.Builder
+	for _, argument := range arguments {
+		_, _ = fmt.Fprint(&b, argument)
+		b.WriteByte(' ')
+	}
+	return b.String()
+}
+
 func Notice(module string, arguments ...any) {
-	if logLevel < 1 {
+	if logLevel.Load() < 1 {
 		return
 	}
 
-	var finalStr string
-	for _, argument := range arguments {
-		finalStr += fmt.Sprint(argument)
-		finalStr += " "
-	}
-
-	log.Printf(aurora.BrightGreen("N[%s]").String()+": %s", module, finalStr)
+	log.Printf(aurora.BrightGreen("N[%s]").String()+": %s", module, formatArgs(arguments))
 }
 
 func Error(module string, arguments ...any) {
-	if logLevel < 2 {
+	if logLevel.Load() < 2 {
 		return
 	}
 
-	var finalStr string
-	for _, argument := range arguments {
-		finalStr += fmt.Sprint(argument)
-		finalStr += " "
-	}
-
-	log.Printf(aurora.BrightRed("E[%s]").String()+": %s", module, finalStr)
+	log.Printf(aurora.BrightRed("E[%s]").String()+": %s", module, formatArgs(arguments))
 }
 
 func Warn(module string, arguments ...any) {
-	if logLevel < 3 {
+	if logLevel.Load() < 3 {
 		return
 	}
 
-	var finalStr string
-	for _, argument := range arguments {
-		finalStr += fmt.Sprint(argument)
-		finalStr += " "
-	}
-
-	log.Printf(aurora.BrightYellow("W[%s]").String()+": %s", module, finalStr)
+	log.Printf(aurora.BrightYellow("W[%s]").String()+": %s", module, formatArgs(arguments))
 }
 
 func Info(module string, arguments ...any) {
-	if logLevel < 4 {
+	if logLevel.Load() < 4 {
 		return
 	}
 
-	var finalStr string
-	for _, argument := range arguments {
-		finalStr += fmt.Sprint(argument)
-		finalStr += " "
-	}
-
-	log.Printf(aurora.BrightCyan("I[%s]").String()+": %s", module, finalStr)
+	log.Printf(aurora.BrightCyan("I[%s]").String()+": %s", module, formatArgs(arguments))
 }
