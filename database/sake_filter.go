@@ -11,7 +11,7 @@ import (
 
 type expression struct {
 	ast   *filter.TreeNode
-	query string
+	query strings.Builder
 	conn  *pgconn.PgConn
 }
 
@@ -23,9 +23,14 @@ func createSqlFilter(conn *pgconn.PgConn, basenode *filter.TreeNode) (value stri
 		}
 	}()
 
-	e := &expression{basenode, "", conn}
+	var e expression
+	e.ast = basenode
+	e.conn = conn
+	e.query.Grow(128)
+	e.query.WriteByte('(')
 	e.filterAppendRoot(basenode)
-	return "(" + e.query + ")", nil
+	e.query.WriteByte(')')
+	return e.query.String(), nil
 }
 
 func (e *expression) filterAppendRoot(basenode *filter.TreeNode) {
@@ -95,21 +100,25 @@ func (e *expression) filterSwitchOperator(node *filter.TreeNode, val1 *filter.Op
 func (e *expression) filterAppendNode(node *filter.TreeNode) {
 	switch v := node.Value.(type) {
 	case *filter.NumberToken:
-		e.query += "'" + strconv.FormatInt(v.Value, 10) + "'"
+		e.query.WriteByte('\'')
+		e.query.WriteString(strconv.FormatInt(v.Value, 10))
+		e.query.WriteByte('\'')
 	case *filter.IdentityToken:
 		e.filterAppendQueryValue(v)
 	case *filter.OperatorToken, *filter.FuncToken:
 		e.filterSwitchFunction(node)
 	case *filter.GroupToken:
 		if v.GroupType == "()" {
-			e.query += "("
+			e.query.WriteByte('(')
 			e.filterAppendRoot(node)
-			e.query += ")"
+			e.query.WriteByte(')')
 			return
 		}
 		panic("unexpected grouping type '" + v.GroupType + "': " + node.String())
 	case *filter.TextToken:
-		e.query += "(" + e.filterPushArg(v.Text) + ")::varchar"
+		e.query.WriteByte('(')
+		e.query.WriteString(e.filterPushArg(v.Text))
+		e.query.WriteString(")::varchar")
 
 	default:
 		panic("unexpected value: " + node.String())
@@ -122,11 +131,11 @@ func (e *expression) filterAppendAnd(args []*filter.TreeNode) {
 		panic("operator missing arguments")
 	}
 
-	e.query += "( "
+	e.query.WriteString("( ")
 	e.filterAppendNode(args[0])
-	e.query += " AND "
+	e.query.WriteString(" AND ")
 	e.filterAppendNode(args[1])
-	e.query += " )"
+	e.query.WriteString(" )")
 }
 
 func (e *expression) filterAppendOr(args []*filter.TreeNode) {
@@ -135,11 +144,11 @@ func (e *expression) filterAppendOr(args []*filter.TreeNode) {
 		panic("operator missing arguments")
 	}
 
-	e.query += "( "
+	e.query.WriteString("( ")
 	e.filterAppendNode(args[0])
-	e.query += " OR "
+	e.query.WriteString(" OR ")
 	e.filterAppendNode(args[1])
-	e.query += " )"
+	e.query.WriteString(" )")
 }
 
 func (e *expression) filterAppendOperator(operator string, args []*filter.TreeNode) {
@@ -147,11 +156,13 @@ func (e *expression) filterAppendOperator(operator string, args []*filter.TreeNo
 	if cnt != 2 {
 		panic("operator requires exactly 2 arguments")
 	}
-	e.query += "( "
+	e.query.WriteString("( ")
 	e.filterAppendNode(args[0])
-	e.query += " " + operator + " "
+	e.query.WriteByte(' ')
+	e.query.WriteString(operator)
+	e.query.WriteByte(' ')
 	e.filterAppendNode(args[1])
-	e.query += " )"
+	e.query.WriteString(" )")
 }
 
 func (e *expression) filterAppendMathOperator(operator string, args []*filter.TreeNode) {
@@ -159,11 +170,13 @@ func (e *expression) filterAppendMathOperator(operator string, args []*filter.Tr
 	if cnt != 2 {
 		panic("operator requires exactly 2 arguments")
 	}
-	e.query += "( ("
+	e.query.WriteString("( (")
 	e.filterAppendNode(args[0])
-	e.query += ")::bigint " + operator + " ("
+	e.query.WriteString(")::bigint ")
+	e.query.WriteString(operator)
+	e.query.WriteString(" (")
 	e.filterAppendNode(args[1])
-	e.query += ")::bigint )"
+	e.query.WriteString(")::bigint )")
 }
 
 func (e *expression) filterAppendFuncSubstring(token *filter.FuncToken) {
@@ -171,35 +184,37 @@ func (e *expression) filterAppendFuncSubstring(token *filter.FuncToken) {
 		panic("substring requires exactly 3 arguments")
 	}
 
-	e.query += "SUBSTRING( "
+	e.query.WriteString("SUBSTRING( ")
 	e.filterAppendRoot(token.Arguments[0])
-	e.query += ", ("
+	e.query.WriteString(", (")
 	e.filterAppendRoot(token.Arguments[1])
-	e.query += ")::bigint, ("
+	e.query.WriteString(")::bigint, (")
 	e.filterAppendRoot(token.Arguments[2])
-	e.query += ")::bigint )"
+	e.query.WriteString(")::bigint )")
 }
 
 // Get a value from the record
 func (e *expression) filterAppendQueryValue(token *filter.IdentityToken) {
 	if token.Name == "ownerid" {
-		e.query += "(owner_id)"
+		e.query.WriteString("(owner_id)")
 		return
 	}
 	if token.Name == "recordid" {
-		e.query += "(record_id)"
+		e.query.WriteString("(record_id)")
 		return
 	}
 	if token.Name == "gameid" {
-		e.query += "(game_id)"
+		e.query.WriteString("(game_id)")
 		return
 	}
 	if token.Name == "tableid" {
-		e.query += "(table_id)"
+		e.query.WriteString("(table_id)")
 		return
 	}
 
-	e.query += "COALESCE(fields->" + e.filterPushArg(token.Name) + "->>'value', '0')"
+	e.query.WriteString("COALESCE(fields->")
+	e.query.WriteString(e.filterPushArg(token.Name))
+	e.query.WriteString("->>'value', '0')")
 }
 
 func (e *expression) filterPushArg(arg string) string {

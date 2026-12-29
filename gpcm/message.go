@@ -170,10 +170,10 @@ func (g *GameSpySession) bestieMessage(command common.GameSpyCommand) {
 	}
 
 	mutex.Lock()
-	defer mutex.Unlock()
 
 	var toSession *GameSpySession
 	if toSession, ok = sessions[uint32(toProfileId)]; !ok || !toSession.LoggedIn {
+		mutex.Unlock()
 		logging.Error(g.ModuleName, "Destination", aurora.Cyan(toProfileId), "is not online")
 		// g.replyError(ErrMessageFriendOffline)
 		sendMessageToSessionBuffer("1", uint32(toProfileId), g, resvDenyMsg)
@@ -181,12 +181,14 @@ func (g *GameSpySession) bestieMessage(command common.GameSpyCommand) {
 	}
 
 	if toSession.GameName != g.GameName {
+		mutex.Unlock()
 		logging.Error(g.ModuleName, "Destination", aurora.Cyan(toProfileId), "is not playing the same game")
 		g.replyError(ErrMessage)
 		return
 	}
 
 	if !toSession.DeviceAuthenticated {
+		mutex.Unlock()
 		logging.Error(g.ModuleName, "Destination", aurora.Cyan(toProfileId), "is not device authenticated")
 		sendMessageToSessionBuffer("1", uint32(toProfileId), g, resvDenyMsg)
 		return
@@ -214,11 +216,13 @@ func (g *GameSpySession) bestieMessage(command common.GameSpyCommand) {
 	}
 
 	if !ok {
+		mutex.Unlock()
 		return
 	}
 
 	newMsg, ok := common.EncodeMatchCommand(cmd, msgMatchData)
 	if !ok || len(newMsg) > 0x200 || (len(newMsg)%4) != 0 {
+		mutex.Unlock()
 		logging.Error(g.ModuleName, "Failed to encode match command; message:", msg)
 		g.replyError(ErrMessage)
 		return
@@ -259,13 +263,26 @@ func (g *GameSpySession) bestieMessage(command common.GameSpyCommand) {
 		newMsgStr = "GPCM90vMAT" + string(cmd) + common.Base64DwcEncoding.EncodeToString(newMsg)
 	}
 
+	toConnIndex := toSession.ConnIndex
 	// Check if this session is on the destination's RecvStatusFromList
+	alreadySentStatus := false
 	for _, friend := range toSession.RecvStatusFromList {
 		if friend == g.User.ProfileId {
-			// The destination has already received a status message from the sender, so we can just send the message
-			sendMessageToSession("1", g.User.ProfileId, toSession, newMsgStr)
-			return
+			alreadySentStatus = true
+			break
 		}
+	}
+
+	if !alreadySentStatus {
+		// Append sender's profile ID to dest's RecvStatusFromList
+		toSession.RecvStatusFromList = append(toSession.RecvStatusFromList, g.User.ProfileId)
+	}
+	mutex.Unlock()
+
+	if alreadySentStatus {
+		// The destination has already received a status message from the sender, so we can just send the message
+		sendOrClose(toConnIndex, formatBMMessage("1", g.User.ProfileId, newMsgStr))
+		return
 	}
 
 	// Send a dummy status message so the destination will accept a message from the sender
@@ -287,13 +304,9 @@ func (g *GameSpySession) bestieMessage(command common.GameSpyCommand) {
 		},
 	})
 
-	if err := common.SendPacket(ServerName, toSession.ConnIndex, []byte(message)); err != nil {
+	if err := common.SendPacket(ServerName, toConnIndex, []byte(message)); err != nil {
 		logging.Error(g.ModuleName, "Failed to send packet:", err)
 	}
-
-	// Append sender's profile ID to dest's RecvStatusFromList
-	toSession.RecvStatusFromList = append(toSession.RecvStatusFromList, g.User.ProfileId)
-
 }
 
 func (g *GameSpySession) mungeMatchReservation(toSession *GameSpySession, msgMatchData *common.MatchCommandData, toProfileId uint32, sameAddress bool) bool {

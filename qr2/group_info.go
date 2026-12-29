@@ -7,6 +7,19 @@ import (
 	"wwfc/common"
 )
 
+var (
+	miiDataKeys [32]string
+	miiNameKeys [32]string
+)
+
+func init() {
+	for i := 0; i < 32; i++ {
+		s := strconv.Itoa(i)
+		miiDataKeys[i] = "+mii" + s
+		miiNameKeys[i] = "+mii_name" + s
+	}
+}
+
 type MiiInfo struct {
 	MiiData string `json:"data"`
 	MiiName string `json:"name"`
@@ -36,11 +49,8 @@ type GroupInfo struct {
 	ServerIndex string    `json:"host,omitempty"`
 	MKWRegion   string    `json:"rk,omitempty"`
 
-	Players  map[string]PlayerInfo `json:"players"`
-	RaceInfo *RaceInfo             `json:"race,omitempty"`
-
-	PlayersRaw      map[string]map[string]string `json:"-"`
-	SortedJoinIndex []string                     `json:"-"`
+	Players map[string]PlayerInfo `json:"players"`
+	RaceInfo *RaceInfo            `json:"race,omitempty"`
 }
 
 type RaceInfo struct {
@@ -49,12 +59,10 @@ type RaceInfo struct {
 	EngineClassID int `json:"cc"`
 }
 
-func getGroupsRaw(gameNames []string, groupNames []string) []GroupInfo {
-	var groupsCopy []GroupInfo
-
-	mutex.Lock()
-	defer mutex.Unlock()
-
+// GetGroups returns a copy of all online rooms without cloning each player's raw Data map.
+func GetGroups(gameNames []string, groupNames []string, sorted bool) []GroupInfo {
+	mutex.RLock()
+	groupsCopy := make([]GroupInfo, 0, len(groups))
 	for _, group := range groups {
 		if len(gameNames) > 0 && !common.StringInSlice(group.GameName, gameNames) {
 			continue
@@ -65,16 +73,11 @@ func getGroupsRaw(gameNames []string, groupNames []string) []GroupInfo {
 		}
 
 		groupInfo := GroupInfo{
-			GroupName:       group.GroupName,
-			GameName:        group.GameName,
-			CreateTime:      group.CreateTime,
-			MatchType:       "",
-			Suspend:         true,
-			ServerIndex:     "",
-			MKWRegion:       "",
-			Players:         map[string]PlayerInfo{},
-			PlayersRaw:      map[string]map[string]string{},
-			SortedJoinIndex: []string{},
+			GroupName:  group.GroupName,
+			GameName:   group.GameName,
+			CreateTime: group.CreateTime,
+			Suspend:    true,
+			Players:    make(map[string]PlayerInfo, len(group.players)),
 		}
 
 		switch group.MatchType {
@@ -102,121 +105,119 @@ func getGroupsRaw(gameNames []string, groupNames []string) []GroupInfo {
 			}
 		}
 
+		type joinEntry struct {
+			idx int
+			str string
+		}
+		var stackJoin [16]joinEntry
+		sortedJoin := stackJoin[:0]
 		for session := range group.players {
-			mapData := map[string]string{}
-			for k, v := range session.Data {
-				mapData[k] = v
-			}
-
-			if login := session.login; login != nil {
-				mapData["+ingamesn"] = login.InGameName
-			} else {
-				mapData["+ingamesn"] = ""
-			}
-
-			groupInfo.PlayersRaw[mapData["+joinindex"]] = mapData
-
-			if mapData["dwc_hoststate"] == "2" && mapData["dwc_suspend"] == "0" {
+			d := session.Data
+			ji := d["+joinindex"]
+			if d["dwc_hoststate"] == "2" && d["dwc_suspend"] == "0" {
 				groupInfo.Suspend = false
 			}
-
-			// Add the join index to the sorted list
-			myJoinIndex, _ := strconv.Atoi(mapData["+joinindex"])
-			added := false
-
-			for i, joinIndex := range groupInfo.SortedJoinIndex {
-				if joinIndex == mapData["+joinindex"] {
-					added = true
-					break
-				}
-
-				intJoinIndex, _ := strconv.Atoi(joinIndex)
-				if intJoinIndex > myJoinIndex {
-					groupInfo.SortedJoinIndex = append(groupInfo.SortedJoinIndex, "")
-					copy(groupInfo.SortedJoinIndex[i+1:], groupInfo.SortedJoinIndex[i:])
-					groupInfo.SortedJoinIndex[i] = mapData["+joinindex"]
-					added = true
+			myIdx, _ := strconv.Atoi(ji)
+			dup := false
+			for _, e := range sortedJoin {
+				if e.str == ji {
+					dup = true
 					break
 				}
 			}
-
-			if !added {
-				groupInfo.SortedJoinIndex = append(groupInfo.SortedJoinIndex, mapData["+joinindex"])
+			if !dup {
+				sortedJoin = append(sortedJoin, joinEntry{idx: myIdx, str: ji})
 			}
+		}
+		if len(sortedJoin) > 1 {
+			// Insertion sort on tiny (<=12 player) stack slice: zero heap allocs.
+			for i := 1; i < len(sortedJoin); i++ {
+				cur := sortedJoin[i]
+				j := i - 1
+				for j >= 0 && sortedJoin[j].idx > cur.idx {
+					sortedJoin[j+1] = sortedJoin[j]
+					j--
+				}
+				sortedJoin[j+1] = cur
+			}
+		}
+
+		isMKW := groupInfo.GameName == "mariokartwii"
+		for session := range group.players {
+			d := session.Data
+			joinIndex := d["+joinindex"]
+			playerInfo := PlayerInfo{
+				Count:     d["+localplayers"],
+				ProfileID: d["dwc_pid"],
+				Suspend:   d["dwc_suspend"],
+			}
+			if login := session.login; login != nil {
+				playerInfo.InGameName = login.InGameName
+			}
+
+			if p := session.pub; p != nil {
+				if fc := p.friendCode.Load(); fc != nil {
+					playerInfo.FriendCode = *fc
+				}
+			}
+			if playerInfo.FriendCode == "" {
+				if pid, err := strconv.ParseUint(playerInfo.ProfileID, 10, 32); err == nil {
+					if fcGame := d["+fcgameid"]; len(fcGame) == 4 {
+						playerInfo.FriendCode = common.CalcFriendCodeString(uint32(pid), fcGame)
+					}
+				}
+			}
+
+			if isMKW {
+				playerInfo.VersusELO = d["ev"]
+				playerInfo.BattleELO = d["eb"]
+			}
+
+			if session.pub == nil || session.pub.hasMii.Load() {
+				for i := 0; i < 32; i++ {
+					miiData := d[miiDataKeys[i]]
+					if miiData == "" {
+						continue
+					}
+					playerInfo.Mii = append(playerInfo.Mii, MiiInfo{
+						MiiData: miiData,
+						MiiName: d[miiNameKeys[i]],
+					})
+				}
+			}
+
+			var connBuf [32]byte
+			cb := connBuf[:0]
+			for _, entry := range sortedJoin {
+				if entry.str == joinIndex {
+					continue
+				}
+				if v := d["+conn_"+entry.str]; v == "" {
+					cb = append(cb, '0')
+				} else {
+					cb = append(cb, v...)
+				}
+			}
+			playerInfo.ConnMap = string(cb)
+
+			if cf := d["+conn_fail"]; cf == "" {
+				playerInfo.ConnFail = "0"
+			} else {
+				playerInfo.ConnFail = cf
+			}
+
+			groupInfo.Players[joinIndex] = playerInfo
 		}
 
 		groupsCopy = append(groupsCopy, groupInfo)
 	}
-
-	return groupsCopy
-}
-
-// GetGroups returns a copy of all online rooms
-func GetGroups(gameNames []string, groupNames []string, sorted bool) []GroupInfo {
-	groupsCopy := getGroupsRaw(gameNames, groupNames)
-
-	for i, group := range groupsCopy {
-		for joinIndex, rawPlayer := range group.PlayersRaw {
-			playerInfo := PlayerInfo{
-				Count:      rawPlayer["+localplayers"],
-				ProfileID:  rawPlayer["dwc_pid"],
-				InGameName: rawPlayer["+ingamesn"],
-			}
-
-			pid, err := strconv.ParseUint(rawPlayer["dwc_pid"], 10, 32)
-			if err == nil {
-				if fcGame := rawPlayer["+fcgameid"]; len(fcGame) == 4 {
-					playerInfo.FriendCode = common.CalcFriendCodeString(uint32(pid), fcGame)
-				}
-			}
-
-			if rawPlayer["gamename"] == "mariokartwii" {
-				playerInfo.VersusELO = rawPlayer["ev"]
-				playerInfo.BattleELO = rawPlayer["eb"]
-			}
-
-			for i := 0; i < 32; i++ {
-				miiData := rawPlayer["+mii"+strconv.Itoa(i)]
-				if miiData == "" {
-					continue
-				}
-
-				playerInfo.Mii = append(playerInfo.Mii, MiiInfo{
-					MiiData: miiData,
-					MiiName: rawPlayer["+mii_name"+strconv.Itoa(i)],
-				})
-			}
-
-			for _, newIndex := range group.SortedJoinIndex {
-				if newIndex == joinIndex {
-					continue
-				}
-
-				if rawPlayer["+conn_"+newIndex] == "" {
-					playerInfo.ConnMap += "0"
-					continue
-				}
-
-				playerInfo.ConnMap += rawPlayer["+conn_"+newIndex]
-			}
-
-			playerInfo.ConnFail = rawPlayer["+conn_fail"]
-			if playerInfo.ConnFail == "" {
-				playerInfo.ConnFail = "0"
-			}
-
-			playerInfo.Suspend = rawPlayer["dwc_suspend"]
-
-			groupsCopy[i].Players[joinIndex] = playerInfo
-		}
-	}
+	mutex.RUnlock()
 
 	if sorted {
 		sort.Slice(groupsCopy, func(i, j int) bool {
 			if groupsCopy[i].CreateTime.Equal(groupsCopy[j].CreateTime) {
 				return groupsCopy[i].GroupName < groupsCopy[j].GroupName
 			}
-
 			return groupsCopy[i].CreateTime.Before(groupsCopy[j].CreateTime)
 		})
 	}

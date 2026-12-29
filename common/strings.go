@@ -4,26 +4,51 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
-	"math/rand"
+	"math/rand/v2"
+	"strings"
 	"unicode/utf16"
 )
 
-var letterRunes = []rune("ABCDEFGHIJKLMNOPQRSTUVWXYZ")
+// BytesToLatin1String converts ASCII bytes directly to a string, preserving
+// Latin-1 rune-to-UTF-8 expansion if any byte >= 0x80 is present.
+func BytesToLatin1String(data []byte) string {
+	for _, b := range data {
+		if b >= 0x80 {
+			var sb strings.Builder
+			sb.Grow(len(data))
+			for _, c := range data {
+				sb.WriteRune(rune(c))
+			}
+			return sb.String()
+		}
+	}
+	return string(data)
+}
+
+// NormalizeMKWRK strips regional suffixes (0-5) from Mario Kart Wii vs_/bt_ keys.
+func NormalizeMKWRK(rk string) string {
+	if len(rk) == 4 && (strings.HasPrefix(rk, "vs_") || strings.HasPrefix(rk, "bt_")) && rk[3] >= '0' && rk[3] < '6' {
+		return rk[:2]
+	}
+	return rk
+}
+
+const letterChars = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
 
 func RandomString(n int) string {
-	b := make([]rune, n)
+	b := make([]byte, n)
 	for i := range b {
-		b[i] = letterRunes[rand.Intn(len(letterRunes))]
+		b[i] = letterChars[rand.IntN(len(letterChars))]
 	}
 	return string(b)
 }
 
-var hexRunes = []rune("0123456789abcdefabcdef")
+const hexCharsLen = len("0123456789abcdefabcdef")
 
 func RandomHexString(n int) string {
-	b := make([]rune, n)
+	b := make([]byte, n)
 	for i := range b {
-		b[i] = letterRunes[rand.Intn(len(hexRunes))]
+		b[i] = letterChars[rand.IntN(hexCharsLen)]
 	}
 	return string(b)
 }
@@ -48,13 +73,15 @@ func GetString(buf []byte) (string, error) {
 }
 
 func GetWideString(buf []byte, byteOrder binary.ByteOrder) (string, error) {
-	var utf16String []uint16
-	for i := 0; i < len(buf)/2; i++ {
-		if buf[i*2] == 0 && buf[i*2+1] == 0 {
+	maxLen := len(buf) / 2
+	utf16String := make([]uint16, 0, maxLen)
+	for i := 0; i < maxLen; i++ {
+		v := byteOrder.Uint16(buf[i*2 : i*2+2])
+		if v == 0 {
 			break
 		}
 
-		utf16String = append(utf16String, byteOrder.Uint16(buf[i*2:i*2+2]))
+		utf16String = append(utf16String, v)
 	}
 	return string(utf16.Decode(utf16String)), nil
 }

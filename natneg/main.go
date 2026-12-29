@@ -67,24 +67,35 @@ type NATNEGSession struct {
 }
 
 type NATNEGClient struct {
-	Cookie          uint32
-	Index           byte
-	ConnectingIndex byte
-	ConnectAck      bool
-	Result          map[byte]byte
-	NegotiateIP     string
-	LocalIP         string
-	ServerIP        string
-	GameName        string
+	Cookie           uint32
+	Index            byte
+	ConnectingIndex  byte
+	ConnectAck       bool
+	Result           map[byte]byte
+	NegotiateIP      string
+	negotiateUDPAddr *net.UDPAddr
+	LocalIP          string
+	ServerIP         string
+	serverIPBytes    [4]byte
+	serverPort       uint16
+	GameName         string
 }
 
 var (
+	natnegMagic = []byte{0xfd, 0xfc, 0x1e, 0x66, 0x6a, 0xb2}
+
 	sessions   = map[uint32]*NATNEGSession{}
 	mutex      = sync.RWMutex{}
 	natnegConn net.PacketConn
 
 	inShutdown atomic.Bool
 	waitGroup  = sync.WaitGroup{}
+	udpBufPool = sync.Pool{
+		New: func() any {
+			var b [1024]byte
+			return &b
+		},
+	}
 )
 
 func StartServer(reload bool) {
@@ -134,20 +145,25 @@ func StartServer(reload bool) {
 		}()
 		logging.Notice("NATNEG", "Listening on", aurora.BrightCyan(address))
 
+		var buf [1024]byte
 		for {
 			if inShutdown.Load() {
 				return
 			}
 
-			buffer := make([]byte, 1024)
-			size, addr, err := conn.ReadFrom(buffer)
+			size, addr, err := conn.ReadFrom(buf[:])
 			if err != nil {
 				continue
 			}
 
+			p := udpBufPool.Get().(*[1024]byte)
+			copy(p[:size], buf[:size])
 			waitGroup.Add(1)
 
-			go handleConnection(conn, addr, buffer[:size])
+			go func(p *[1024]byte, size int, addr net.Addr) {
+				defer udpBufPool.Put(p)
+				handleConnection(conn, addr, p[:size])
+			}(p, size, addr)
 		}
 	}()
 }
@@ -179,7 +195,7 @@ func handleConnection(conn net.PacketConn, addr net.Addr, buffer []byte) {
 	defer waitGroup.Done()
 
 	// Validate the packet magic
-	if len(buffer) < 12 || !bytes.Equal(buffer[:6], []byte{0xfd, 0xfc, 0x1e, 0x66, 0x6a, 0xb2}) {
+	if len(buffer) < 12 || !bytes.Equal(buffer[:6], natnegMagic) {
 		logging.Error("NATNEG:"+addr.String(), "Invalid packet header")
 		return
 	}
@@ -194,7 +210,10 @@ func handleConnection(conn net.PacketConn, addr net.Addr, buffer []byte) {
 	command := buffer[7]
 	cookie := binary.BigEndian.Uint32(buffer[8:12])
 
-	moduleName := "NATNEG:" + fmt.Sprintf("%08x/", cookie) + addr.String()
+	var moduleName string
+	if logging.IsLevelEnabled(1) {
+		moduleName = "NATNEG:" + fmt.Sprintf("%08x/", cookie) + addr.String()
+	}
 
 	var session *NATNEGSession
 
@@ -316,10 +335,7 @@ func closeSession(moduleName string, session *NATNEGSession) {
 		reportAck = append(reportAck, 0x00, client.Index, 0x00)
 		reportAck = append(reportAck, 0x00, 0x00, 0x00, 0x06, 0x00, 0x00)
 
-		addr, err := net.ResolveUDPAddr("udp", client.NegotiateIP)
-		common.ShouldNotError(err)
-
-		_, _ = natnegConn.WriteTo(reportAck, addr)
+		_, _ = natnegConn.WriteTo(reportAck, client.resolveNegotiateAddr())
 	}
 
 	logging.Info(moduleName, "Deleted session")
@@ -354,7 +370,19 @@ func (client *NATNEGClient) isMapped() bool {
 	return true
 }
 
+func (client *NATNEGClient) resolveNegotiateAddr() *net.UDPAddr {
+	if client.negotiateUDPAddr == nil {
+		addr, err := net.ResolveUDPAddr("udp", client.NegotiateIP)
+		common.ShouldNotError(err)
+		client.negotiateUDPAddr = addr
+	}
+	return client.negotiateUDPAddr
+}
+
 func createPacketHeader(version byte, command byte, cookie uint32) []byte {
-	header := []byte{0xfd, 0xfc, 0x1e, 0x66, 0x6a, 0xb2, version, command}
-	return binary.BigEndian.AppendUint32(header, cookie)
+	header := make([]byte, 12, 24)
+	copy(header[:6], natnegMagic)
+	header[6], header[7] = version, command
+	binary.BigEndian.PutUint32(header[8:12], cookie)
+	return header
 }

@@ -3,35 +3,51 @@ package common
 import (
 	"net/netip"
 	"strconv"
-	"strings"
 )
 
+// ParseIPv4 parses "a.b.c.d" or "a.b.c.d:port" without allocating.
+func ParseIPv4(ip string) (octets [4]byte, port uint16, ok bool) {
+	cur, idx, inPort, hasDigit := 0, 0, false, false
+	for i := 0; i < len(ip); i++ {
+		c := ip[i]
+		switch {
+		case c >= '0' && c <= '9':
+			cur = cur*10 + int(c-'0')
+			hasDigit = true
+		case c == '.' && !inPort && hasDigit && idx < 3 && cur <= 255:
+			octets[idx] = byte(cur)
+			idx++
+			cur, hasDigit = 0, false
+		case c == ':' && !inPort && hasDigit && idx == 3 && cur <= 255:
+			octets[3] = byte(cur)
+			inPort = true
+			cur, hasDigit = 0, false
+		default:
+			return octets, 0, false
+		}
+	}
+	if !hasDigit || idx != 3 {
+		return octets, 0, false
+	}
+	if inPort {
+		if cur > 65535 {
+			return octets, 0, false
+		}
+		return octets, uint16(cur), true
+	}
+	if cur > 255 {
+		return octets, 0, false
+	}
+	octets[3] = byte(cur)
+	return octets, 0, true
+}
+
 func IPFormatToInt(ip string) (int32, uint16) {
-	port := 0
-
-	if strings.Contains(ip, ":") {
-		ipSplit := strings.Split(ip, ":")
-
-		var err error
-		port, err = strconv.Atoi(ipSplit[1])
-		if err != nil {
-			panic(err)
-		}
-
-		ip = ipSplit[0]
+	o, port, ok := ParseIPv4(ip)
+	if !ok {
+		panic(strconv.ErrSyntax)
 	}
-
-	var intIP int
-	for i, s := range strings.Split(ip, ".") {
-		val, err := strconv.Atoi(s)
-		if err != nil {
-			panic(err)
-		}
-
-		intIP |= val << (24 - i*8)
-	}
-
-	return int32(intIP), uint16(port)
+	return int32((uint32(o[0]) << 24) | (uint32(o[1]) << 16) | (uint32(o[2]) << 8) | uint32(o[3])), port
 }
 
 func IPFormatNoPortToInt(ip string) int32 {
@@ -55,21 +71,8 @@ func IPFormatToStringLE(ip string) (string, string) {
 }
 
 func IPFormatBytes(ip string) []byte {
-	if strings.Contains(ip, ":") {
-		ip = strings.Split(ip, ":")[0]
-	}
-
-	var bytes []byte
-	for _, s := range strings.Split(ip, ".") {
-		val, err := strconv.Atoi(s)
-		if err != nil {
-			panic(err)
-		}
-
-		bytes = append(bytes, byte(val))
-	}
-
-	return bytes
+	intIP, _ := IPFormatToInt(ip)
+	return []byte{byte(intIP >> 24), byte(intIP >> 16), byte(intIP >> 8), byte(intIP)}
 }
 
 var (

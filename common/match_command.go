@@ -708,8 +708,20 @@ func EncodeMatchCommand(command byte, data MatchCommandData) ([]byte, bool) {
 }
 
 func LogMatchCommand(moduleName string, dest string, command byte, data MatchCommandData) {
+	if !logging.IsLevelEnabled(1) {
+		return
+	}
 	logging.Notice(moduleName, "Match", aurora.Yellow(GetMatchCommandString(command)), "to", aurora.BrightCyan(dest))
 
+	if command == MatchResvDeny && data.ResvDeny != nil {
+		reasonByte := fmt.Sprintf("0x%02X", data.ResvDeny.Reason)
+		logging.Notice(moduleName, "Reason:", aurora.BrightRed(data.ResvDeny.ReasonString), "("+aurora.Cyan(reasonByte).String()+")")
+		return
+	}
+
+	if !logging.IsLevelEnabled(4) {
+		return
+	}
 	if command == MatchReservation && data.Reservation != nil {
 		logging.Info(moduleName, "Match type:", aurora.Cyan(fmt.Sprintf("0x%02X", data.Reservation.MatchType)))
 		logging.Info(moduleName, "Local player count:", aurora.Cyan(data.Reservation.LocalPlayerCount))
@@ -720,8 +732,5 @@ func LogMatchCommand(moduleName string, dest string, command byte, data MatchCom
 		logging.Info(moduleName, "Max client count:", aurora.Cyan(data.ResvOK.MaxPlayers))
 		logging.Info(moduleName, "Sender slot:", aurora.Cyan(data.ResvOK.SenderAID))
 		logging.Info(moduleName, "Receiver's new slot:", aurora.Cyan(data.ResvOK.ReceiverNewAID))
-	} else if command == MatchResvDeny && data.ResvDeny != nil {
-		reasonByte := fmt.Sprintf("0x%02X", data.ResvDeny.Reason)
-		logging.Notice(moduleName, "Reason:", aurora.BrightRed(data.ResvDeny.ReasonString), "("+aurora.Cyan(reasonByte).String()+")")
 	}
 }

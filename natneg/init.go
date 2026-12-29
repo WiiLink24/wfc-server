@@ -84,12 +84,28 @@ func (session *NATNEGSession) handleInit(conn net.PacketConn, addr net.Addr, buf
 
 	if portType != PortTypeGamePort {
 		sender.NegotiateIP = addr.String()
+		if ua, ok := addr.(*net.UDPAddr); ok {
+			cp := *ua
+			sender.negotiateUDPAddr = &cp
+		} else {
+			sender.negotiateUDPAddr = nil
+		}
 	}
 	if localPort != 0 {
 		sender.LocalIP = localIPStr
 	}
 	if useGamePort == 0 || portType == PortTypeGamePort {
 		sender.ServerIP = addr.String()
+		if ua, ok := addr.(*net.UDPAddr); ok {
+			if ip4 := ua.IP.To4(); ip4 != nil {
+				copy(sender.serverIPBytes[:], ip4)
+				sender.serverPort = uint16(ua.Port)
+			}
+		} else {
+			ip, port := common.IPFormatToInt(sender.ServerIP)
+			sender.serverIPBytes = [4]byte{byte(ip >> 24), byte(ip >> 16), byte(ip >> 8), byte(ip)}
+			sender.serverPort = port
+		}
 	}
 
 	if !sender.isMapped() {

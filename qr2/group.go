@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"os"
 	"strconv"
-	"strings"
 	"time"
 	"wwfc/common"
 	"wwfc/logging"
@@ -64,22 +63,18 @@ func processResvOK(moduleName string, matchVersion int, reservation common.Match
 		}
 
 		if group.GameName == "mariokartwii" {
-			rk := sender.Data["rk"]
-
 			// Check and remove regional searches due to the limited player count
 			// China (ID 6) gets a pass because it was never released
-			if len(rk) == 4 && (strings.HasPrefix(rk, "vs_") || strings.HasPrefix(rk, "bt_")) && rk[3] >= '0' && rk[3] < '6' {
-				rk = rk[:2]
-			}
-
-			group.MKWRegion = rk
+			group.MKWRegion = common.NormalizeMKWRK(sender.Data["rk"])
 		}
 
+		sender.beginDataWrite()
 		sender.Data["+joinindex"] = "0"
 		if matchVersion == 90 {
 			sender.Data["+localplayers"] = strconv.FormatUint(uint64(resvOK.LocalPlayerCount), 10)
 			sender.Data["+aid"] = strconv.FormatUint(uint64(resvOK.SenderAID), 10)
 		}
+		sender.commitDataWrite()
 
 		sender.groupPointer = group
 		sender.GroupName = group.GroupName
@@ -107,8 +102,12 @@ func processResvOK(moduleName string, matchVersion int, reservation common.Match
 
 	defer func() {
 		// Set connecting once the join index is set
+		sender.beginDataWrite()
 		sender.Data["+conn_"+destination.Data["+joinindex"]] = "1"
+		sender.commitDataWrite()
+		destination.beginDataWrite()
 		destination.Data["+conn_"+sender.Data["+joinindex"]] = "1"
+		destination.commitDataWrite()
 	}()
 
 	if group.players[destination] {
@@ -134,11 +133,13 @@ func processResvOK(moduleName string, matchVersion int, reservation common.Match
 		destination.removeFromGroup()
 	}
 
+	destination.beginDataWrite()
 	destination.Data["+joinindex"] = strconv.Itoa(group.LastJoinIndex)
 	if matchVersion == 90 {
 		destination.Data["+localplayers"] = strconv.FormatUint(uint64(reservation.LocalPlayerCount), 10)
 		destination.Data["+aid"] = strconv.FormatUint(uint64(resvOK.ReceiverNewAID), 10)
 	}
+	destination.commitDataWrite()
 
 	// Add player to group
 	group.players[destination] = true
@@ -152,8 +153,12 @@ func processTellAddr(moduleName string, sender *Session, destination *Session) {
 	common.MaybeUnused(moduleName)
 	if sender.groupPointer != nil && sender.groupPointer == destination.groupPointer {
 		// Just assume the connection is successful if TELL_ADDR is used
+		sender.beginDataWrite()
 		sender.Data["+conn_"+destination.Data["+joinindex"]] = "2"
+		sender.commitDataWrite()
+		destination.beginDataWrite()
 		destination.Data["+conn_"+sender.Data["+joinindex"]] = "2"
+		destination.commitDataWrite()
 	}
 }
 
@@ -375,17 +380,25 @@ func ProcessNATNEGReport(result byte, ip1 string, ip2 string) {
 		resultString = "2"
 	}
 
+	session1.beginDataWrite()
+	session2.beginDataWrite()
 	session1.Data["+conn_"+session2.Data["+joinindex"]] = resultString
 	session2.Data["+conn_"+session1.Data["+joinindex"]] = resultString
 
+	var connFail1, connFail2 int
 	if result != 1 {
 		// Increment +conn_fail
-		connFail1, _ := strconv.Atoi(session1.Data["+conn_fail"])
-		connFail2, _ := strconv.Atoi(session2.Data["+conn_fail"])
+		connFail1, _ = strconv.Atoi(session1.Data["+conn_fail"])
+		connFail2, _ = strconv.Atoi(session2.Data["+conn_fail"])
 		connFail1++
 		connFail2++
 		session1.Data["+conn_fail"] = strconv.Itoa(connFail1)
 		session2.Data["+conn_fail"] = strconv.Itoa(connFail2)
+	}
+	session1.commitDataWrite()
+	session2.commitDataWrite()
+
+	if result != 1 {
 		logging.Event(
 			"natneg_failed",
 			map[string]any{
@@ -491,10 +504,12 @@ func ProcessUSER(senderPid uint32, senderIP uint64, packet []byte) {
 	mutex.Lock()
 	defer mutex.Unlock()
 
+	session.beginDataWrite()
 	for i, name := range miiName {
 		session.Data["+mii"+strconv.Itoa(i)] = miiData[i]
 		session.Data["+mii_name"+strconv.Itoa(i)] = name
 	}
+	session.commitDataWrite()
 }
 
 // findNewServer attempts to find the new server/host in the group when the current server goes down.

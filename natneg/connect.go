@@ -62,15 +62,18 @@ func (session *NATNEGSession) sendConnectRequests(moduleName string) {
 
 func (client *NATNEGClient) sendConnectRequestPacket(conn net.PacketConn, destination *NATNEGClient, version byte) {
 	connectHeader := createPacketHeader(version, NNConnectRequest, destination.Cookie)
-	connectHeader = append(connectHeader, common.IPFormatBytes(client.ServerIP)...)
-	_, port := common.IPFormatToInt(client.ServerIP)
-	connectHeader = binary.BigEndian.AppendUint16(connectHeader, port)
+	if client.serverPort != 0 {
+		connectHeader = append(connectHeader, client.serverIPBytes[:]...)
+		connectHeader = binary.BigEndian.AppendUint16(connectHeader, client.serverPort)
+	} else {
+		ip, port := common.IPFormatToInt(client.ServerIP)
+		connectHeader = append(connectHeader, byte(ip>>24), byte(ip>>16), byte(ip>>8), byte(ip))
+		connectHeader = binary.BigEndian.AppendUint16(connectHeader, port)
+	}
 	// Two bytes: "gotyourdata" and "finished"
 	connectHeader = append(connectHeader, 0x42, 0x00)
 
-	destIPAddr, err := net.ResolveUDPAddr("udp", destination.NegotiateIP)
-	common.ShouldNotError(err)
-	_, _ = conn.WriteTo(connectHeader, destIPAddr)
+	_, _ = conn.WriteTo(connectHeader, destination.resolveNegotiateAddr())
 }
 
 func (session *NATNEGSession) handleConnectReply(conn net.PacketConn, addr net.Addr, buffer []byte, moduleName string, version byte) {

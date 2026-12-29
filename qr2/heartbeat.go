@@ -1,6 +1,7 @@
 package qr2
 
 import (
+	"bytes"
 	"encoding/binary"
 	"net"
 	"strconv"
@@ -11,23 +12,82 @@ import (
 	"github.com/logrusorgru/aurora/v3"
 )
 
+func ip4ToStrings(addr *net.UDPAddr) (ipStr, portStr, ipLEStr, portLEStr string) {
+	ip4 := addr.IP.To4()
+	if ip4 == nil {
+		s := addr.String()
+		ipStr, portStr = common.IPFormatToString(s)
+		ipLEStr, portLEStr = common.IPFormatToStringLE(s)
+		return
+	}
+	intIP := int32((uint32(ip4[0]) << 24) | (uint32(ip4[1]) << 16) | (uint32(ip4[2]) << 8) | uint32(ip4[3]))
+	ipStr = strconv.FormatInt(int64(intIP), 10)
+	portStr = strconv.FormatUint(uint64(addr.Port), 10)
+	intIPLE := int32((uint32(ip4[3]) << 24) | (uint32(ip4[2]) << 16) | (uint32(ip4[1]) << 8) | uint32(ip4[0]))
+	ipLEStr = strconv.FormatInt(int64(intIPLE), 10)
+	portLEStr = portStr
+	return
+}
+
+var (
+	qr2InternKeys = map[string]string{
+		"gamename": "gamename", "gamever": "gamever", "hostname": "hostname", "hostport": "hostport",
+		"publicip": "publicip", "publicport": "publicport", "localip0": "localip0", "localip1": "localip1",
+		"localport": "localport", "natneg": "natneg", "statechanged": "statechanged",
+		"dwc_pid": "dwc_pid", "dwc_mver": "dwc_mver", "dwc_mtype": "dwc_mtype", "dwc_mresv": "dwc_mresv",
+		"dwc_hoststate": "dwc_hoststate", "dwc_suspend": "dwc_suspend",
+		"maxplayers": "maxplayers", "numplayers": "numplayers",
+		"rk": "rk", "ev": "ev", "eb": "eb", "p": "p", "g": "g", "f": "f", "r": "r", "s": "s",
+	}
+	qr2InternVals = map[string]string{
+		"": "", "0": "0", "1": "1", "2": "2", "3": "3", "4": "4", "5": "5", "6": "6", "7": "7",
+		"8": "8", "9": "9", "10": "10", "11": "11", "12": "12", "90": "90",
+		"vs": "vs", "bt": "bt",
+		"vs_0": "vs_0", "vs_1": "vs_1", "vs_2": "vs_2", "vs_3": "vs_3", "vs_4": "vs_4", "vs_5": "vs_5",
+		"bt_0": "bt_0", "bt_1": "bt_1", "bt_2": "bt_2", "bt_3": "bt_3", "bt_4": "bt_4", "bt_5": "bt_5",
+		"mariokartwii": "mariokartwii", "mariokartds": "mariokartds", "smashbrawlwii": "smashbrawlwii",
+	}
+)
+
+func internQR2(table map[string]string, b []byte) string {
+	if s, ok := table[string(b)]; ok {
+		return s
+	}
+	return string(b)
+}
+
 func heartbeat(moduleName string, conn net.PacketConn, addr net.UDPAddr, buffer []byte) {
 	sessionId := binary.BigEndian.Uint32(buffer[1:5])
-	values := strings.Split(string(buffer[5:]), "\u0000")
 
-	payload := map[string]string{}
-	unknowns := []string{}
-	for i := 0; i < len(values)-1; i += 2 {
-		if len(values[i]) == 0 || values[i][0] == '+' {
+	payload := make(map[string]string, 16)
+	var firstUnknown string
+	rest := buffer[5:]
+	for len(rest) > 0 {
+		kEnd := bytes.IndexByte(rest, 0)
+		if kEnd < 0 {
+			break
+		}
+		keyBytes := rest[:kEnd]
+		rest = rest[kEnd+1:]
+		vEnd := bytes.IndexByte(rest, 0)
+		if vEnd < 0 {
+			break
+		}
+		valBytes := rest[:vEnd]
+		rest = rest[vEnd+1:]
+
+		if len(keyBytes) == 0 || keyBytes[0] == '+' {
 			continue
 		}
 
-		if values[i] == "unknown" {
-			unknowns = append(unknowns, values[i+1])
+		if len(keyBytes) == 7 && string(keyBytes) == "unknown" {
+			if firstUnknown == "" {
+				firstUnknown = string(valBytes)
+			}
 			continue
 		}
 
-		payload[values[i]] = values[i+1]
+		payload[internQR2(qr2InternKeys, keyBytes)] = internQR2(qr2InternVals, valBytes)
 	}
 
 	if payload["dwc_mtype"] != "" {
@@ -38,7 +98,7 @@ func heartbeat(moduleName string, conn net.PacketConn, addr net.UDPAddr, buffer 
 		logging.Info(moduleName, "Host state:", aurora.Cyan(payload["dwc_hoststate"]))
 	}
 
-	realIP, realPort := common.IPFormatToString(addr.String())
+	realIP, realPort, realIPLE, realPortLE := ip4ToStrings(&addr)
 
 	noIP := false
 	if ip, ok := payload["publicip"]; !ok || ip == "0" {
@@ -53,7 +113,6 @@ func heartbeat(moduleName string, conn net.PacketConn, addr net.UDPAddr, buffer 
 			return
 		}
 	} else if !noIP && clientEndianness == ClientLittleEndian {
-		realIPLE, realPortLE := common.IPFormatToStringLE(addr.String())
 		if payload["publicip"] != realIPLE || payload["publicport"] != realPortLE {
 			// Client is mistaken about its public IP
 			logging.Error(moduleName, "Public IP mismatch")
@@ -65,7 +124,7 @@ func heartbeat(moduleName string, conn net.PacketConn, addr net.UDPAddr, buffer 
 	payload["publicip"] = realIP
 	payload["publicport"] = realPort
 
-	lookupAddr := makeLookupAddr(addr.String())
+	lookupAddr := makeLookupAddrUDP(&addr)
 
 	statechanged, ok := payload["statechanged"]
 	if ok && statechanged == "2" {
@@ -77,17 +136,17 @@ func heartbeat(moduleName string, conn net.PacketConn, addr net.UDPAddr, buffer 
 	}
 
 	if ratingError := checkValidRating(moduleName, payload); ratingError != "ok" {
-		mutex.Lock()
+		mutex.RLock()
 		session, sessionExists := sessions[lookupAddr]
 		if sessionExists && session.login != nil {
 			profileId := session.login.ProfileID
 
-			mutex.Unlock()
+			mutex.RUnlock()
 			gpErrorCallback(profileId, ratingError)
 			return
 		} else {
 			// Else don't return and move on, so we can return an error once logged in
-			mutex.Unlock()
+			mutex.RUnlock()
 		}
 	}
 
@@ -96,7 +155,7 @@ func heartbeat(moduleName string, conn net.PacketConn, addr net.UDPAddr, buffer 
 		return
 	}
 
-	if len(unknowns) > 0 {
+	if firstUnknown != "" {
 		// Try to login using the first unknown as a profile ID
 		// This makes it possible to execute the exploit on the client sooner
 
@@ -105,9 +164,8 @@ func heartbeat(moduleName string, conn net.PacketConn, addr net.UDPAddr, buffer 
 		if !sessionExists {
 			logging.Error(moduleName, "Session not found")
 		} else if sessionPtr.login == nil {
-			profileId := unknowns[0]
-			logging.Info(moduleName, "Attempting to use unknown as profile ID", aurora.Cyan(profileId))
-			sessionPtr.setProfileID(moduleName, profileId, "")
+			logging.Info(moduleName, "Attempting to use unknown as profile ID", aurora.Cyan(firstUnknown))
+			sessionPtr.setProfileID(moduleName, firstUnknown, "")
 		}
 		session = *sessionPtr
 		mutex.Unlock()

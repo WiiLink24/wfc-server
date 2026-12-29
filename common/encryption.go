@@ -4,15 +4,30 @@ import (
 	"time"
 )
 
+// EncryptTypeX encrypts data into a newly allocated buffer.
 func EncryptTypeX(key []byte, challenge []byte, data []byte) []byte {
-	returnData := make([]byte, 20)
-	returnData = append(returnData, data...)
+	return EncryptTypeXTo(make([]byte, 0, 20+len(data)), key, challenge, data)
+}
+
+// EncryptTypeXTo encrypts data into dst (reusing its backing array when large enough),
+// enabling zero-allocation encryption with pooled buffers.
+func EncryptTypeXTo(dst []byte, key []byte, challenge []byte, data []byte) []byte {
+	need := 20 + len(data)
+	var returnData []byte
+	if cap(dst) >= need {
+		returnData = dst[:need]
+	} else {
+		returnData = make([]byte, need)
+	}
+	copy(returnData[20:], data)
 
 	rnd := time.Now().Unix()
+	keyLen := len(key)
+	chalLen := len(challenge)
 
 	for i := 0; i < 20; i++ {
 		rnd = (rnd * 0x343FD) + 0x269EC3
-		returnData[i] = byte(rnd ^ int64(key[i%len(key)]) ^ int64(challenge[i%len(challenge)]))
+		returnData[i] = byte(rnd ^ int64(key[i%keyLen]) ^ int64(challenge[i%chalLen]))
 	}
 
 	headerLen := 7
@@ -21,15 +36,14 @@ func EncryptTypeX(key []byte, challenge []byte, data []byte) []byte {
 	returnData[2] = 0x00
 	returnData[headerLen-1] = byte((20 - headerLen) ^ 0xea)
 
-	header := returnData[:20]
-	encxkey := make([]byte, 261)
-	returnData = initEncrypt(encxkey, key, challenge, returnData)
-	func6e(encxkey, returnData)
+	var encxkey [261]byte
+	payload := initEncrypt(&encxkey, key, challenge, returnData)
+	func6e(&encxkey, payload)
 
-	return append(header, returnData...)
+	return returnData
 }
 
-func initEncrypt(encxkey, key, validate, data []byte) []byte {
+func initEncrypt(encxkey *[261]byte, key, validate, data []byte) []byte {
 	// TODO: Bounds
 	headerLen := (data[0] ^ 0xec) + 2
 	dataStart := data[headerLen-1] ^ 0xea
@@ -38,15 +52,16 @@ func initEncrypt(encxkey, key, validate, data []byte) []byte {
 	return data[headerLen+dataStart:]
 }
 
-func enctypexFuncX(encxkey, key, challenge, data []byte) {
+func enctypexFuncX(encxkey *[261]byte, key, challenge, data []byte) {
+	keyLen := len(key)
 	for i := 0; i < len(data); i++ {
-		challenge[(int(key[i%len(key)])*i)&7] ^= challenge[i&7] ^ data[i]
+		challenge[(int(key[i%keyLen])*i)&7] ^= challenge[i&7] ^ data[i]
 	}
 
 	func4(encxkey, challenge, 8)
 }
 
-func func4(encxkey, challenge []byte, challengeLen int) {
+func func4(encxkey *[261]byte, challenge []byte, challengeLen int) {
 	for i := 0; i < 256; i++ {
 		encxkey[i] = byte(i)
 	}
@@ -56,9 +71,7 @@ func func4(encxkey, challenge []byte, challengeLen int) {
 	t1 := 0
 	for i := 255; i != -1; i-- {
 		t1, n1, n2 = func5(encxkey, i, challenge, challengeLen, n1, n2)
-		t2 := encxkey[i]
-		encxkey[i] = encxkey[t1]
-		encxkey[t1] = t2
+		encxkey[i], encxkey[t1] = encxkey[t1], encxkey[i]
 	}
 
 	encxkey[256] = encxkey[1]
@@ -68,26 +81,21 @@ func func4(encxkey, challenge []byte, challengeLen int) {
 	encxkey[260] = encxkey[n1&0xff]
 }
 
-func func5(encxkey []byte, cnt int, id []byte, idLen, n1, n2 int) (int, int, int) {
+func func5(encxkey *[261]byte, cnt int, id []byte, idLen, n1, n2 int) (int, int, int) {
 	if cnt == 0 {
 		return 0, n1, n2
 	}
 
 	mask := 1
-	doLoop := true
-	if cnt > 1 {
-		for doLoop {
-			mask = (mask << 1) + 1
-			doLoop = mask < cnt
-		}
+	for cnt > 1 && mask < cnt {
+		mask = (mask << 1) + 1
 	}
 
 	i := 0
-	tmp := 0
-	doLoop = true
-	for doLoop {
-		n1 = int(encxkey[n1&0xff] + id[n2])
-		n2 += 1
+	var tmp int
+	for {
+		n1 = int(encxkey[byte(n1)] + id[n2])
+		n2++
 
 		if n2 >= idLen {
 			n2 = 0
@@ -96,75 +104,63 @@ func func5(encxkey []byte, cnt int, id []byte, idLen, n1, n2 int) (int, int, int
 
 		tmp = n1 & mask
 
-		i += 1
+		i++
 		if i > 11 {
 			tmp %= cnt
 		}
 
-		doLoop = tmp > cnt
+		if tmp <= cnt {
+			return tmp, n1, n2
+		}
 	}
-
-	return tmp, n1, n2
 }
 
-func func6e(encxkey []byte, data []byte) []byte {
-	for i := 0; i < len(data); i++ {
-		data[i] = func7e(encxkey, data[i])
+func func6e(encxkey *[261]byte, data []byte) {
+	k256 := encxkey[256]
+	k257 := encxkey[257]
+	k258 := encxkey[258]
+	k259 := encxkey[259]
+	k260 := encxkey[260]
+
+	for i, d := range data {
+		c := encxkey[k256]
+		k256++
+		k257 += c
+
+		a := k260
+		b := encxkey[k257]
+		c = encxkey[a]
+		encxkey[a] = b
+
+		a = encxkey[k259]
+		b = k257
+		encxkey[b] = a
+
+		a = encxkey[k256]
+		b = k259
+		encxkey[b] = a
+
+		encxkey[k256] = c
+
+		k258 += encxkey[c]
+		a = encxkey[k258]
+		c = encxkey[k259]
+		b = encxkey[k257]
+		c += b
+		b = encxkey[k260]
+		c += b
+		b = encxkey[c]
+		c = encxkey[k256]
+		a += c
+		c = encxkey[b] ^ encxkey[a] ^ d
+		k260 = c
+		k259 = d
+		data[i] = c
 	}
 
-	return data
-}
-
-func func7e(encxkey []byte, d byte) byte {
-	a := encxkey[256]
-	b := encxkey[257]
-	c := encxkey[a]
-	encxkey[256] = (a + 1) & 0xff
-	encxkey[257] = (b + c) & 0xff
-
-	a = encxkey[260]
-	b = encxkey[257]
-	b = encxkey[b]
-	c = encxkey[a]
-	encxkey[a] = b
-
-	a = encxkey[259]
-	b = encxkey[257]
-	a = encxkey[a]
-	encxkey[b] = a
-
-	a = encxkey[256]
-	b = encxkey[259]
-	a = encxkey[a]
-	encxkey[b] = a
-
-	a = encxkey[256]
-	encxkey[a] = c
-
-	b = encxkey[258]
-	a = encxkey[c]
-	c = encxkey[259]
-	b = (a + b) & 0xff
-	encxkey[258] = b
-
-	a = b
-	c = encxkey[c]
-	b = encxkey[257]
-	b = encxkey[b]
-	a = encxkey[a]
-	c = (b + c) & 0xff
-	b = encxkey[260]
-	b = encxkey[b]
-	c = (b + c) & 0xff
-	b = encxkey[c]
-	c = encxkey[256]
-	c = encxkey[c]
-	a = (a + c) & 0xff
-	c = encxkey[b]
-	b = encxkey[a]
-	c ^= b ^ d
-	encxkey[260] = c
-	encxkey[259] = d
-
-	return c
+	encxkey[256] = k256
+	encxkey[257] = k257
+	encxkey[258] = k258
+	encxkey[259] = k259
+	encxkey[260] = k260
 }

@@ -47,7 +47,9 @@ func SetDeviceAuthenticated(profileID uint32) {
 	if login, exists := logins[profileID]; exists {
 		login.DeviceAuthenticated = true
 		if login.session != nil {
+			login.session.beginDataWrite()
 			login.session.Data["+deviceauth"] = "1"
+			login.session.commitDataWrite()
 		}
 	}
 }
@@ -67,8 +69,8 @@ func Logout(profileID uint32) {
 }
 
 func GetMyGroupInfo(profileId uint32) (groupName string, isPrivate bool, aid string) {
-	mutex.Lock()
-	defer mutex.Unlock()
+	mutex.RLock()
+	defer mutex.RUnlock()
 
 	login := logins[profileId]
 	if login == nil || login.session == nil || login.session.groupPointer == nil {

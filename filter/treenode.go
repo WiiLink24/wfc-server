@@ -14,7 +14,7 @@ type TreeNode struct {
 
 // NewTreeElement Creates a new TreeElement.
 func NewTreeNode(value Token) *TreeNode {
-	return &TreeNode{value, nil, make([]*TreeNode, 0)}
+	return &TreeNode{Value: value}
 }
 
 // Parent Returns the current element parent
@@ -107,22 +107,23 @@ func (n *TreeNode) indexOf(element *TreeNode) int {
 }
 
 func (n *TreeNode) StringContent() string {
+	if n.Value.Error() != nil {
+		return fmt.Sprintf("[ERROR: %s]", n.Value.Error())
+	}
+	if len(n.items) == 0 {
+		return ""
+	}
 	lines := make([]string, len(n.items))
 	for i, v := range n.items {
 		lines[i] = v.String()
 	}
-	if n.Value.Error() != nil {
-		return fmt.Sprintf("[ERROR: %s]", n.Value.Error())
-	} else if len(lines) > 0 {
-		return strings.Join(lines, ",")
-	} else {
-		return ""
-	}
+	return strings.Join(lines, ",")
 }
 
 func (n *TreeNode) String() string {
-	if n.StringContent() == "" {
+	content := n.StringContent()
+	if content == "" {
 		return n.Value.String()
 	}
-	return fmt.Sprintf("[%s:%s]", n.Value.String(), n.StringContent())
+	return fmt.Sprintf("[%s:%s]", n.Value.String(), content)
 }

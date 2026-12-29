@@ -19,17 +19,13 @@ type GameInfo struct {
 
 var (
 	gameList           []GameInfo
-	readGameList       = false
-	gameListIDLookup   = map[int]int{}
-	gameListNameLookup = map[string]int{}
-	mutex              = sync.RWMutex{}
+	gameListOnce       sync.Once
+	gameListIDLookup   map[int]int
+	gameListNameLookup map[string]int
 )
 
 func GetGameInfoByID(gameId int) *GameInfo {
 	ReadGameList()
-
-	mutex.Lock()
-	defer mutex.Unlock()
 
 	if index, ok := gameListIDLookup[gameId]; ok && index < len(gameList) {
 		return &gameList[index]
@@ -40,9 +36,6 @@ func GetGameInfoByID(gameId int) *GameInfo {
 
 func GetGameInfoByName(name string) *GameInfo {
 	ReadGameList()
-
-	mutex.Lock()
-	defer mutex.Unlock()
 
 	if index, ok := gameListNameLookup[name]; ok && index < len(gameList) {
 		return &gameList[index]
@@ -70,17 +63,17 @@ func GetGameIDOrPanic(name string) int {
 }
 
 func ReadGameList() {
-	mutex.Lock()
-	defer mutex.Unlock()
+	gameListOnce.Do(loadGameList)
+}
 
-	if readGameList {
-		return
-	}
-
+func loadGameList() {
 	file, err := os.Open("game_list.tsv")
 	if err != nil {
 		panic(err)
 	}
+	defer func() {
+		ShouldNotError(file.Close())
+	}()
 
 	reader := csv.NewReader(file)
 	reader.Comma = '\t'
@@ -89,9 +82,9 @@ func ReadGameList() {
 		panic(err)
 	}
 
-	gameList = []GameInfo{}
-	gameListIDLookup = map[int]int{}
-	gameListNameLookup = map[string]int{}
+	gameList = make([]GameInfo, 0, len(csvList))
+	gameListIDLookup = make(map[int]int, len(csvList))
+	gameListNameLookup = make(map[string]int, len(csvList))
 
 	for index, entry := range csvList {
 		gameId := -1
@@ -127,8 +120,6 @@ func ReadGameList() {
 		}
 		gameListNameLookup[entry[1]] = index
 	}
-
-	readGameList = true
 }
 
 func GetExpectedUnitCode(gameName string) byte {

@@ -1,12 +1,17 @@
 package common
 
 import (
+	"net"
 	"net/rpc"
+	"sync/atomic"
 	"time"
 	"wwfc/logging"
 )
 
-var rpcFrontend *rpc.Client
+var (
+	rpcFrontend *rpc.Client
+	ipcFrontend atomic.Pointer[IPCStream]
+)
 
 type RPCFrontendPacket struct {
 	Server string
@@ -30,32 +35,71 @@ func ConnectFrontend() {
 			<-time.After(200 * time.Millisecond)
 		}
 	}
+
+	// Negotiate fast binary IPC stream for hot-path packet forwarding.
+	var dataAddr string
+	if err := rpcFrontend.Call("RPCFrontendPacket.GetDataAddress", struct{}{}, &dataAddr); err == nil && dataAddr != "" {
+		if conn, err := net.Dial("tcp", dataAddr); err == nil {
+			ipcFrontend.Store(NewIPCStream(conn))
+		} else {
+			logging.Warn("COMMON", "Failed to connect binary IPC stream, falling back to RPC:", err)
+		}
+	}
+}
+
+func sendIPC(server string, index uint64, data []byte, isClose bool) (bool, error) {
+	stream := ipcFrontend.Load()
+	if stream == nil {
+		return false, nil
+	}
+	serverID, err := ServerNameToID(server)
+	if err != nil {
+		return true, err
+	}
+	if isClose {
+		err = stream.WriteBackendCloseConn(serverID, index)
+	} else {
+		err = stream.WriteSendPacket(serverID, index, data)
+	}
+	return true, err
+}
+
+func callFrontend(server string, index uint64, data []byte, isClose bool) error {
+	handled, err := sendIPC(server, index, data, isClose)
+	if !handled && rpcFrontend == nil {
+		ConnectFrontend()
+		handled, err = sendIPC(server, index, data, isClose)
+	}
+	if !handled {
+		method := "RPCFrontendPacket.SendPacket"
+		if isClose {
+			method = "RPCFrontendPacket.CloseConnection"
+		}
+		err = rpcFrontend.Call(method, RPCFrontendPacket{Server: server, Index: index, Data: data}, nil)
+	}
+	if err != nil {
+		if isClose {
+			logging.Error("COMMON", "Failed to close connection:", err)
+		} else {
+			logging.Error("COMMON", "Failed to send packet to frontend:", err)
+		}
+	}
+	return err
 }
 
 // SendPacket is used by backend servers to send a packet to a connection
 func SendPacket(server string, index uint64, data []byte) error {
-	if rpcFrontend == nil {
-		ConnectFrontend()
-	}
-
-	err := rpcFrontend.Call("RPCFrontendPacket.SendPacket", RPCFrontendPacket{Server: server, Index: index, Data: data}, nil)
-	if err != nil {
-		logging.Error("COMMON", "Failed to send packet to frontend:", err)
-	}
-	return err
+	return callFrontend(server, index, data, false)
 }
 
 // CloseConnection is used by backend servers to close a connection
 func CloseConnection(server string, index uint64) error {
-	if rpcFrontend == nil {
-		ConnectFrontend()
-	}
+	return callFrontend(server, index, nil, true)
+}
 
-	err := rpcFrontend.Call("RPCFrontendPacket.CloseConnection", RPCFrontendPacket{Server: server, Index: index}, nil)
-	if err != nil {
-		logging.Error("COMMON", "Failed to close connection:", err)
-	}
-	return err
+// GetIPCFrontend returns the active binary IPC stream, if connected.
+func GetIPCFrontend() *IPCStream {
+	return ipcFrontend.Load()
 }
 
 // Ready will notify the frontend that the backend is ready to accept connections

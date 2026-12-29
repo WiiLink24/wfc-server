@@ -1,10 +1,7 @@
 package qr2
 
 import (
-	"fmt"
 	"net"
-	"strconv"
-	"strings"
 	"time"
 	"wwfc/common"
 	"wwfc/logging"
@@ -12,29 +9,25 @@ import (
 	"github.com/logrusorgru/aurora/v3"
 )
 
+const hexUpper = "0123456789ABCDEF"
+
 func sendChallenge(conn net.PacketConn, addr net.UDPAddr, session Session, lookupAddr uint64) {
 	challenge := session.Challenge
 	if challenge == "" {
 		// Generate challenge
-		addrString := strings.Split(addr.String(), ":")
-		var hexIP string
-		for _, i := range strings.Split(addrString[0], ".") {
-			val, err := strconv.ParseUint(i, 10, 64)
-			if err != nil {
-				panic(err)
-			}
-
-			hexIP += fmt.Sprintf("%02X", val)
+		ip4 := addr.IP.To4()
+		var hexBuf [12]byte
+		for i := 0; i < 4; i++ {
+			hexBuf[i*2] = hexUpper[ip4[i]>>4]
+			hexBuf[i*2+1] = hexUpper[ip4[i]&0xf]
 		}
+		port := uint16(addr.Port)
+		hexBuf[8] = hexUpper[(port>>12)&0xf]
+		hexBuf[9] = hexUpper[(port>>8)&0xf]
+		hexBuf[10] = hexUpper[(port>>4)&0xf]
+		hexBuf[11] = hexUpper[port&0xf]
 
-		port, err := strconv.ParseUint(addrString[1], 10, 64)
-		if err != nil {
-			panic(err)
-		}
-
-		hexPort := fmt.Sprintf("%04X", port)
-
-		challenge = common.RandomString(6) + "00" + hexIP + hexPort
+		challenge = common.RandomString(6) + "00" + string(hexBuf[:])
 		mutex.Lock()
 		if sessionPtr := sessions[lookupAddr]; sessionPtr != nil {
 			sessionPtr.Challenge = challenge
@@ -45,8 +38,11 @@ func sendChallenge(conn net.PacketConn, addr net.UDPAddr, session Session, looku
 		mutex.Unlock()
 	}
 
-	response := createResponseHeader(ChallengeRequest, session.SessionID)
-	response = append(response, []byte(challenge)...)
+	response := make([]byte, 0, 7+len(challenge)+1)
+	var hdr [7]byte
+	writeResponseHeader(&hdr, ChallengeRequest, session.SessionID)
+	response = append(response, hdr[:]...)
+	response = append(response, challenge...)
 	response = append(response, 0)
 
 	go func() {
@@ -59,14 +55,14 @@ func sendChallenge(conn net.PacketConn, addr net.UDPAddr, session Session, looku
 				continue
 			}
 
-			mutex.Lock()
+			mutex.RLock()
 			session, ok := sessions[lookupAddr]
 			if !ok || session.Authenticated || session.LastKeepAlive < time.Now().UTC().Unix()-60 {
-				mutex.Unlock()
+				mutex.RUnlock()
 				return
 			}
 			addr = session.Addr
-			mutex.Unlock()
+			mutex.RUnlock()
 		}
 		logging.Info("QR2", "Failed to send challenge to", aurora.Cyan(addr.String()))
 		mutex.Lock()

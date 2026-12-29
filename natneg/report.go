@@ -27,8 +27,11 @@ func (session *NATNEGSession) handleReport(conn net.PacketConn, addr net.Addr, b
 	// mappingScheme := buffer[7]
 	// gameName, err := common.GetString(buffer[11:])
 
-	moduleName := "NATNEG:" + fmt.Sprintf("%08x/", session.Cookie) + addr.String()
-	logging.Notice(moduleName, "Report from", aurora.BrightCyan(clientIndex), "result:", aurora.Cyan(result))
+	var moduleName string
+	if logging.IsLevelEnabled(1) {
+		moduleName = "NATNEG:" + fmt.Sprintf("%08x/", session.Cookie) + addr.String()
+		logging.Notice(moduleName, "Report from", aurora.BrightCyan(clientIndex), "result:", aurora.Cyan(result))
+	}
 
 	if client, exists := session.Clients[clientIndex]; exists {
 		if client.ConnectingIndex == clientIndex {
